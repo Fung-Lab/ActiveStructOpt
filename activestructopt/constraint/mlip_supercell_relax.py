@@ -21,6 +21,8 @@ class MLIPSupercellRelax(BaseConstraint):
   hundred, so the relaxation is capped at steps rather than run to
   convergence.
   """
+  hard_only = True
+
   def __init__(self, mlip = 'uma-s-1p2p1', task_name = 'omat',
     inference_settings = 'nitro', device = 'cuda', minimum_length = 8.4,
     rattle = 0.05, fmax = 0.08, steps = 300, require_converged = False,

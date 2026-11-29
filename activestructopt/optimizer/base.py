@@ -38,17 +38,20 @@ def rms_distance(s1: IStructure, s2: IStructure):
   return np.sqrt(np.mean(np.sum(disp ** 2, axis = 1)))
 
 def select_distinct(candidates, references: list[IStructure], N,
-  min_distance = 0.25):
+  min_distance = 0.25, accept = None):
   """Goes through candidates (an iterable, best first) and keeps each one
   that is at least min_distance (Å, see rms_distance) from every reference
-  structure (e.g. the dataset) and every candidate already kept, until N are
-  kept. May return fewer than N, or none."""
+  structure (e.g. the dataset) and every candidate already kept, and (if
+  accept is given) for which accept(candidate) is True, until N are kept.
+  accept is only called on candidates that pass the distance check, since it
+  may be expensive (e.g. an MD burn-in). May return fewer than N, or none."""
   selected = []
   if N <= 0:
     return selected
   for candidate in candidates:
     if all(rms_distance(candidate, s) >= min_distance
-      for s in references + selected):
+      for s in references + selected) and (
+      accept is None or accept(candidate)):
       selected.append(candidate)
       if len(selected) == N:
         break
@@ -129,17 +132,34 @@ class BestPerStart:
           self.fb_cells[starti + j] = cells[j].clone().detach()
 
   def select(self, template: IStructure, references: list[IStructure], N,
-    min_distance = 0.25):
+    min_distance = 0.25, hard_constraints = None):
     """Up to N structures, each at least min_distance (Å) from the
-    references and each other: first the main records, by objective, then
-    (if save_only_constrained and too few are found) the fallback records,
-    by constraint violation, then objective. Structures are built from the
-    records lazily, as they are checked."""
+    references and each other, and not rejected by any of hard_constraints
+    (if given): first the main records, by objective, then (if
+    save_only_constrained and too few are found) the fallback records, by
+    constraint violation, then objective. Structures are built from the
+    records lazily, as they are checked, and the hard constraints are only
+    run on structures that pass the distance check."""
+    accept = None
+    if hard_constraints:
+      n_checked = [0]
+      n_rejected = [0]
+      def accept(structure):
+        n_checked[0] += 1
+        for constraint in hard_constraints:
+          if constraint.hard_constraint(structure):
+            n_rejected[0] += 1
+            reason = getattr(constraint, 'last_reason', None)
+            print(f'Suggestion rejected by {type(constraint).__name__}'
+              + (f': {reason}' if reason else ''), flush = True)
+            return False
+        return True
+
     objs = self.objs.cpu().numpy()
     order = [j for j in np.argsort(objs, kind = 'stable')
       if self.pos[j] is not None]
     selected = select_distinct((to_structure(template, self.pos[j],
-      self.cells[j]) for j in order), references, N, min_distance)
+      self.cells[j]) for j in order), references, N, min_distance, accept)
     n_main = len(selected)
 
     if self.save_only_constrained and n_main < N:
@@ -149,12 +169,16 @@ class BestPerStart:
         if self.fb_pos[j] is not None]
       selected += select_distinct((to_structure(template, self.fb_pos[j],
         self.fb_cells[j]) for j in fb_order), references + selected,
-        N - n_main, min_distance)
+        N - n_main, min_distance, accept)
       print(f'WARNING: only {n_main} of {N} suggested structures satisfy '
         f'the constraints; {len(selected) - n_main} more are the least '
         'violating')
 
+    if hard_constraints:
+      print(f'Hard constraints: {n_rejected[0]} of {n_checked[0]} checked '
+        'suggestions rejected', flush = True)
     if len(selected) < N:
       print(f'WARNING: only {len(selected)} of {N} requested structures are '
-        f'at least {min_distance} Å from each other and the dataset')
+        f'at least {min_distance} Å from each other and the dataset'
+        + (' and pass the hard constraints' if hard_constraints else ''))
     return selected

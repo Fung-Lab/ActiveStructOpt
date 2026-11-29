@@ -26,12 +26,15 @@ class MLIPBurnIn(BaseConstraint):
   used by the EXAFS simulation (run_md in simulation/exafs.py), with the same
   D^2_min check that run_md applies to the whole run (see common/d2min.py).
   Only the burn-in is run, and no trajectory or log files are written.
+  Hard only: as an optimizer constraint, it filters the suggested structures.
 
   A structure is rejected if, in any block of d2min_block_ps of the burn-in,
   the D^2_min of the block-averaged positions relative to the starting
   structure is above d2min_level for more than d2min_max_frac of the atoms,
   or above d2min_max_atom for any atom.
   """
+  hard_only = True
+
   def __init__(self, mlip = 'uma-s-1p2p1', task_name = 'omat',
     inference_settings = 'nitro', device = 'cuda', timestep = 1.25,
     temp = 300, friction = 0.002, check_interval = 4, burnin_steps = 1600,

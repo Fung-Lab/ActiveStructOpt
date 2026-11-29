@@ -11,6 +11,56 @@ from pymatgen.core import Lattice
 import torch
 import numpy as np
 
+def _mad(x):
+  """Median absolute deviation of the 1D array x."""
+  return float(np.median(np.abs(x - np.median(x))))
+
+def auto_energy_scale(models, dataset, objective, energy_model, nuisances,
+  targets, device, batch_size = 32):
+  """MAD(L) / MAD(E) over the dataset structures, where L is the surrogate
+  objective (summed over the models, after the nuisance fit, as in the
+  optimizer) and E the energy (eV) of each structure: the energy weight that
+  makes the two terms vary by comparable amounts across the dataset. The
+  median absolute deviation is used rather than the standard deviation so a
+  few outliers (e.g. a high energy structure) do not set the scale. Returns
+  None if either spread is zero or not finite."""
+  structures = dataset.structures
+  Ls, Es = [], []
+  start = 0
+  while start < len(structures):
+    stop = min(start + batch_size, len(structures))
+    try:
+      with torch.no_grad():
+        pos = [torch.tensor(s.cart_coords, dtype = torch.float32,
+          device = device) for s in structures[start:stop]]
+        cell = [torch.tensor(s.lattice.matrix, dtype = torch.float32,
+          device = device) for s in structures[start:stop]]
+        batch_data = models[0].batch_pos_cell(pos, cell, structures[0])
+        predictions = [models[m].predict(batch_data, prepared = True,
+          mask = dataset.simfuncs[m].mask) for m in range(len(models))]
+        for m, nu in enumerate(nuisances):
+          if nu is not None:
+            predictions[m] = nu.apply(predictions[m], targets[m],
+              nu.initial_params(predictions[m], targets[m]))
+        objs, _ = objective.get(predictions, targets, device = device,
+          N = stop - start, M = len(models))
+        Ls.append(torch.sum(objs, dim = 0).detach().cpu().numpy())
+        Es.append(energy_model.get(batch_data).detach().cpu().numpy())
+        del predictions, objs, batch_data
+      start = stop
+    except torch.cuda.OutOfMemoryError:
+      torch.cuda.empty_cache()
+      assert batch_size > 1, "Out of memory with only one structure"
+      batch_size //= 2
+  L, E = np.concatenate(Ls), np.concatenate(Es)
+  keep = np.isfinite(L) & np.isfinite(E)
+  mad_L, mad_E = _mad(L[keep]), _mad(E[keep])
+  print(f'Auto energy scale: MAD(L) = {mad_L:.4g}, MAD(E) = {mad_E:.4g} eV '
+    f'over {int(keep.sum())} dataset structures', flush = True)
+  if not (mad_L > 0 and mad_E > 0 and np.isfinite(mad_L / mad_E)):
+    return None
+  return mad_L / mad_E
+
 @registry.register_optimizer("TorchMT")
 class TorchMT(BaseOptimizer):
   def __init__(self) -> None:
@@ -25,13 +75,24 @@ class TorchMT(BaseOptimizer):
     pos_lr = 0.001, cell_lr = 0.001, random_starts = False,
     save_only_constrained_structures = False, min_distance = 0.25,
     energy_model: BaseEnergy = None, energy_scale = 0.0,
-    nuisance_lr = None, **kwargs) -> list[IStructure]:
+    energy_scale_mult = 1.0, nuisance_lr = None,
+    **kwargs) -> list[IStructure]:
     """Returns the best structure found by each start, sorted by objective,
     keeping only the first N that are at least min_distance (Å, see
     optimizer.base.rms_distance) from each other and the dataset.
 
     If energy_model is given and energy_scale is nonzero, energy_scale times
-    the energy (eV) of each structure is added to its objective.
+    the energy (eV) of each structure is added to its objective. With
+    energy_scale = 'auto', the scale is energy_scale_mult times MAD(L) /
+    MAD(E) over the dataset structures (see auto_energy_scale), recomputed
+    at every call, so energy_scale_mult is in units of that spread ratio and
+    carries over between targets and objectives. If the ratio cannot be
+    computed, the energy is not used. A numeric energy_scale is also
+    multiplied by energy_scale_mult.
+
+    Constraints with hard_only set (e.g. MLIPBurnIn) are left out of the
+    objective and applied to the suggested structures as they are selected:
+    candidates they reject are skipped in favor of the next best.
 
     If a simulation has structure-wide nuisance parameters (see
     BaseSimulation.get_nuisance, e.g. ΔE0 of EXAFS), each start has its own,
@@ -40,7 +101,19 @@ class TorchMT(BaseOptimizer):
     nuisance_lr (or the simulation's default). The model's predictions are
     of the raw spectra, which the nuisance fit maps onto the target before
     the objective."""
-    use_energy = energy_model is not None and energy_scale != 0.0
+    # Hard only constraints (e.g. MLIPBurnIn) are not differentiable, so they
+    # filter the suggested structures instead of entering the objective
+    hard_constraints = [c for c in constraints if c.hard_only]
+    constraints = [c for c in constraints if not c.hard_only]
+
+    auto_scale = isinstance(energy_scale, str)
+    if auto_scale and energy_scale != 'auto':
+      raise ValueError(f"energy_scale must be a number or 'auto', not "
+        f"{energy_scale!r}")
+    use_energy = energy_model is not None and energy_scale_mult != 0.0 and (
+      auto_scale or energy_scale != 0.0)
+    if use_energy and not auto_scale:
+      energy_scale = energy_scale_mult * energy_scale
 
     starting_structures = [sampler.sample(
       ) for _ in range(starts)] if random_starts else [dataset.structures[
@@ -71,6 +144,18 @@ class TorchMT(BaseOptimizer):
     nuisance_params = [None if nu is None else [torch.zeros(nu.n_params,
       device = device, requires_grad = True) for _ in range(nstarts)]
       for nu in nuisances]
+
+    if use_energy and auto_scale:
+      ratio = auto_energy_scale(models, dataset, objective, energy_model,
+        nuisances, targets, device)
+      if ratio is None:
+        print('WARNING: auto energy scale could not be computed from the '
+          'dataset; the energy is not used', flush = True)
+        use_energy = False
+      else:
+        energy_scale = energy_scale_mult * ratio
+        print(f'Energy scale: {energy_scale:.4g} ({energy_scale_mult:g} x '
+          f'{ratio:.4g})', flush = True)
 
     to_optimize = []
     if optimize_atoms:
@@ -187,4 +272,5 @@ class TorchMT(BaseOptimizer):
     del targets, data_pos, data_cell, nuisance_params
 
     return best.select(starting_structures[0], dataset.structures, N,
-      min_distance = min_distance), obj_values
+      min_distance = min_distance, hard_constraints = hard_constraints
+      ), obj_values
