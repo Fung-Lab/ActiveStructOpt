@@ -91,8 +91,10 @@ class RMC(BaseOptimizer):
     objective: BaseObjective, sampler: BaseSampler,
     constraints: list[BaseConstraint], N = 1, starts = 128,
     iters_per_start = 1000, random_starts = True, step_min = 0.0,
-    step_max = 0.2, lattice_prob = 0.1, lattice_step = 0.02,
-    optimize_lattice = True, T = 'auto', uphill_accept = 0.3,
+    step_max = 0.2, lattice_prob = 'auto', volume_prob = 0.5,
+    volume_step = 0.03, shape_step = 0.02, jacobian = True,
+    optimize_lattice = True, adapt_frac = 0.2, adapt_interval = 20,
+    target_accept = 0.4, T = 'auto', uphill_accept = 0.3,
     anneal = 0.1, rmc_constraints = None, n_candidates = None,
     energy_model: BaseEnergy = None, relax = True, relax_fmax = 0.05,
     relax_steps = 500, relax_cell = None, min_distance = 0.25,
@@ -105,15 +107,49 @@ class RMC(BaseOptimizer):
     1. RMC: starts independent Metropolis chains (from sampler samples if
     random_starts, otherwise from the dataset structures, then samples) are
     run for iters_per_start steps each, batched over the chains, with no
-    gradients. Each step moves one random atom of each chain by a random
-    direction and a distance uniform in [step_min, step_max] (Å) or, with
-    probability lattice_prob (0 if not optimize_lattice), strains its cell
-    by I + ε, ε symmetric with entries uniform in ±lattice_step, keeping the
-    fractional coordinates. A move that raises the objective by Δ is
-    accepted with probability exp(-Δ / T). With T = 'auto', T is set at the
-    first step so that the median uphill move is accepted with probability
-    uphill_accept. T is annealed geometrically to anneal * T by the last
-    step. The objective is the surrogate objective summed over the models
+    gradients. The cell moves follow isothermal-isobaric (NPT) Metropolis
+    Monte Carlo (McDonald, Mol. Phys. 23, 41 (1972); Frenkel & Smit,
+    Understanding Molecular Simulation, 2nd ed. (2002), Section 5.4), with
+    variable cell shape as in Yashonath & Rao, Mol. Phys. 54, 245 (1985).
+    The atoms are effectively in fractional coordinates: a cell move
+    changes the cell h (rows are the lattice vectors) and moves every atom
+    with it. Each step makes one move of each chain, chosen at random:
+
+    - Atom move: one random atom is displaced by a random direction and a
+      distance uniform in [step_min, step_max] (Å), at a fixed cell.
+    - Volume move (with probability lattice_prob * volume_prob): a random
+      walk in ln V, Δ ln V uniform in ±volume_step, scaling the cell
+      isotropically. As in Frenkel & Smit's ln V random walk, the
+      acceptance gains the Jacobian (V'/V)^(N+1) of the scaled coordinates
+      and of the ln V measure (if jacobian), at zero pressure.
+    - Shape move (with probability lattice_prob * (1 - volume_prob)): a
+      volume preserving strain h -> h expm(ε), ε symmetric (no rotation)
+      and traceless (det expm(ε) = exp(tr ε) = 1), with independent entries
+      uniform in ±shape_step before the trace is removed. Since ε and -ε are
+      equally likely and expm(-ε) undoes expm(ε), the proposal is
+      symmetric, and the volume, so the Jacobian, does not change.
+
+    lattice_prob = 'auto' makes one cell move per sweep of N atom moves on
+    average (lattice_prob = 1 / N for N atoms), as is usual in NPT Monte
+    Carlo (Frenkel & Smit, Section 5.4). Without optimize_lattice there are
+    only atom moves.
+
+    During the first adapt_frac of the steps (the burn-in), the step size of
+    each move type (step_min and step_max together, volume_step,
+    shape_step) is adapted every adapt_interval steps toward an acceptance
+    of target_accept for that move type, since one cell move changes every
+    interatomic distance and so the objective far more than one atom move.
+    Adapting breaks detailed balance, so the step sizes are fixed
+    afterwards (Frenkel & Smit, Chapter 3).
+
+    A move that raises the objective by Δ is accepted with probability
+    min(1, exp(-Δ / T) J), J the Jacobian above (1 for atom and shape
+    moves). With T = 'auto', T is set at the first step so that the median
+    uphill move is accepted with probability uphill_accept. T is annealed
+    geometrically to anneal * T by the last step. Without the Jacobian,
+    the chains are biased to smaller cells than the target distribution,
+    though at the low T reached by annealing the objective dominates
+    either way. The objective is the surrogate objective summed over the models
     (with each simulation's nuisance parameters, e.g. ΔE0 of EXAFS, refit
     to every proposal) plus the soft constraints of rmc_constraints: the
     names of the constraint classes to use, by default all those that
@@ -142,8 +178,6 @@ class RMC(BaseOptimizer):
     chain, (M, iters_per_start, starts), as in TorchMT."""
     device = models[0].device
     M = len(models)
-    if not optimize_lattice:
-      lattice_prob = 0.0
     if relax_cell is None:
       relax_cell = optimize_lattice
     if n_candidates is None:
@@ -163,6 +197,23 @@ class RMC(BaseOptimizer):
       j].copy() if j < dataset.N else sampler.sample(
       ) for j in range(starts)]
     template = starting_structures[0]
+    natoms = len(template)
+    if not optimize_lattice:
+      lattice_prob = 0.0
+    elif lattice_prob == 'auto':
+      lattice_prob = 1 / natoms
+    # Probability of each move type, and its step size, adapted during the
+    # burn-in. The atom step is step_max, with step_min scaled along with it
+    move_probs = torch.tensor([1 - lattice_prob, lattice_prob * volume_prob,
+      lattice_prob * (1 - volume_prob)], device = device)
+    steps = [float(step_max), float(volume_step), float(shape_step)]
+    step_bounds = [(0.005, 1.0), (1e-4, 0.5), (1e-4, 0.3)]
+    step_ratio = step_min / step_max if step_max > 0 else 0.0
+    n_adapt = int(adapt_frac * iters_per_start)
+    window_proposed = torch.zeros(3, device = device)
+    window_accepted = torch.zeros(3, device = device)
+    total_proposed = torch.zeros(3, device = device)
+    total_accepted = torch.zeros(3, device = device)
     # The unmodified starts taken from the dataset are not recorded, as they
     # have already been simulated
     from_dataset = torch.tensor([(not random_starts) and j < dataset.N
@@ -188,11 +239,14 @@ class RMC(BaseOptimizer):
       obj_values[:, 0, :] = cur_objs.cpu()
 
     T0 = None if T == 'auto' else float(T)
-    n_accepted = 0
+    move_names = ['atom', 'volume', 'shape']
     log_every = max(1, iters_per_start // 10)
     for i in range(1, iters_per_start):
-      new_pos, new_cell = self._propose(pos, cell, step_min, step_max,
-        lattice_prob, lattice_step)
+      move = torch.multinomial(move_probs, starts, replacement = True)
+      new_pos, new_cell, log_jac = self._propose(pos, cell, move,
+        step_ratio * steps[0], steps[0], steps[1], steps[2], natoms)
+      if not jacobian:
+        log_jac = torch.zeros_like(log_jac)
       new_obj, new_objs = surrogate.total(new_pos, new_cell)
       Δ = new_obj - cur_obj
 
@@ -203,13 +257,37 @@ class RMC(BaseOptimizer):
         print(f'RMC auto temperature: T = {T0:.4g}', flush = True)
       Ti = T0 * anneal ** ((i - 1) / max(1, iters_per_start - 2))
 
-      accept = torch.isfinite(new_obj) & ((Δ <= 0) | (torch.log(torch.rand(
-        starts, device = device)) < -Δ / Ti))
+      # Metropolis with the NPT Jacobian: min(1, exp(-Δ / T) J), as
+      # log u < -Δ / T + ln J (Frenkel & Smit, Section 5.4)
+      accept = torch.isfinite(new_obj) & (torch.log(torch.rand(starts,
+        device = device)) < -Δ / Ti + log_jac)
       pos = torch.where(accept[:, None, None], new_pos, pos)
       cell = torch.where(accept[:, None, None], new_cell, cell)
       cur_obj = torch.where(accept, new_obj, cur_obj)
       cur_objs = torch.where(accept[None, :], new_objs, cur_objs)
-      n_accepted += int(accept.sum())
+
+      # Acceptance of each move type, in the adaptation window and overall
+      proposed = torch.bincount(move, minlength = 3).float()
+      accepted = torch.bincount(move[accept], minlength = 3).float()
+      window_proposed += proposed
+      window_accepted += accepted
+      total_proposed += proposed
+      total_accepted += accepted
+      # Burn-in step size adaptation toward target_accept for each move
+      # type; the step sizes are fixed after the burn-in to keep detailed
+      # balance (Frenkel & Smit, Chapter 3)
+      if i <= n_adapt and i % adapt_interval == 0:
+        for t in range(3):
+          if window_proposed[t] > 0:
+            rate = float(window_accepted[t] / window_proposed[t])
+            steps[t] = float(np.clip(steps[t] * np.exp(rate - target_accept),
+              *step_bounds[t]))
+        window_proposed.zero_()
+        window_accepted.zero_()
+        if i + adapt_interval > n_adapt:
+          print('RMC step sizes fixed after burn-in: ' + ', '.join(
+            f'{name} {s:.4g}' for name, s, p in zip(move_names, steps,
+            move_probs.tolist()) if p > 0), flush = True)
 
       improved = accept & (cur_obj < best_obj)
       best_obj = torch.where(improved, cur_obj, best_obj)
@@ -220,8 +298,10 @@ class RMC(BaseOptimizer):
         obj_values[:, i, :] = cur_objs.cpu()
       if i % log_every == 0 or i == iters_per_start - 1:
         finite = best_obj[torch.isfinite(best_obj)]
+        acceptance = ', '.join(f'{name} {float(a / p):.3f}' for name, a, p in
+          zip(move_names, total_accepted, total_proposed) if p > 0)
         print(f'RMC step {i}/{iters_per_start - 1}: T = {Ti:.4g}, '
-          f'acceptance {n_accepted / (i * starts):.3f}, best objective '
+          f'acceptance ({acceptance}), best objective '
           + (f'{float(finite.min()):.4g}, median '
           f'{float(finite.median()):.4g}' if len(finite) else 'none'),
           flush = True)
@@ -322,30 +402,54 @@ class RMC(BaseOptimizer):
     return selected, obj_values
 
   @staticmethod
-  def _propose(pos, cell, step_min, step_max, lattice_prob, lattice_step):
-    """A proposal for every chain: one atom displaced, or (with probability
-    lattice_prob) the cell strained at fixed fractional coordinates."""
-    S, natoms, _ = pos.shape
+  def _propose(pos, cell, move, step_min, step_max, volume_step, shape_step,
+    natoms):
+    """A proposal for every chain, by its move type (0 atom, 1 volume,
+    2 shape; see RMC.run): the new positions (S, natoms, 3) and cells
+    (S, 3, 3), and the log of the NPT Jacobian of each move, (S,).
+
+    Cell moves map h -> h A for a 3x3 matrix A. The rows of the cell are the
+    lattice vectors and x = f h, so x -> x A keeps the fractional
+    coordinates f (scaled coordinates, as in NPT Monte Carlo)."""
+    S = pos.shape[0]
     device = pos.device
     new_pos, new_cell = pos.clone(), cell.clone()
-    lattice_move = torch.rand(S, device = device) < lattice_prob
+    log_jac = torch.zeros(S, device = device)
 
-    atom_chains = torch.nonzero(~lattice_move).flatten()
-    if len(atom_chains) > 0:
-      atoms = torch.randint(natoms, (len(atom_chains),), device = device)
-      direction = torch.randn((len(atom_chains), 3), device = device)
+    # Atom moves, at fixed cell
+    chains = torch.nonzero(move == 0).flatten()
+    if len(chains) > 0:
+      atoms = torch.randint(natoms, (len(chains),), device = device)
+      direction = torch.randn((len(chains), 3), device = device)
       direction = direction / torch.norm(direction, dim = 1, keepdim = True)
       distance = step_min + (step_max - step_min) * torch.rand(
-        (len(atom_chains), 1), device = device)
-      new_pos[atom_chains, atoms] += direction * distance
+        (len(chains), 1), device = device)
+      new_pos[chains, atoms] += direction * distance
 
-    lattice_chains = torch.nonzero(lattice_move).flatten()
-    if len(lattice_chains) > 0:
-      ε = lattice_step * (2 * torch.rand((len(lattice_chains), 3, 3),
+    # Volume moves: a random walk in ln V, so A = (V'/V)^(1/3) I. The
+    # Jacobian of the scaled coordinates is (V'/V)^N and that of the ln V
+    # measure V'/V, so ln J = (N + 1) Δ ln V (Frenkel & Smit, Section 5.4)
+    chains = torch.nonzero(move == 1).flatten()
+    if len(chains) > 0:
+      dlnV = volume_step * (2 * torch.rand(len(chains), device = device) - 1)
+      scale = torch.exp(dlnV / 3)[:, None, None]
+      new_cell[chains] = cell[chains] * scale
+      new_pos[chains] = pos[chains] * scale
+      log_jac[chains] = (natoms + 1) * dlnV
+
+    # Shape moves: A = expm(ε), ε symmetric (a pure strain, no rotation) and
+    # traceless (det A = exp(tr ε) = 1, so the volume and the Jacobian do
+    # not change). ε and -ε are equally likely and expm(-ε) = expm(ε)^-1,
+    # so the proposal is symmetric (variable shape NPT Monte Carlo, Yashonath
+    # & Rao, Mol. Phys. 54, 245 (1985))
+    chains = torch.nonzero(move == 2).flatten()
+    if len(chains) > 0:
+      ε = shape_step * (2 * torch.rand((len(chains), 3, 3),
         device = device) - 1)
-      strain = torch.eye(3, device = device) + (ε + ε.transpose(1, 2)) / 2
-      # Rows of the cell are the lattice vectors and x = f h, so h -> h S
-      # and x -> x S keep the fractional coordinates f
-      new_cell[lattice_chains] = cell[lattice_chains] @ strain
-      new_pos[lattice_chains] = pos[lattice_chains] @ strain
-    return new_pos, new_cell
+      ε = (ε + ε.transpose(1, 2)) / 2
+      ε = ε - torch.diagonal(ε, dim1 = 1, dim2 = 2).sum(-1)[:, None, None
+        ] / 3 * torch.eye(3, device = device)
+      A = torch.linalg.matrix_exp(ε)
+      new_cell[chains] = cell[chains] @ A
+      new_pos[chains] = pos[chains] @ A
+    return new_pos, new_cell, log_jac
