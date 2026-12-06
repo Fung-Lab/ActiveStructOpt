@@ -17,6 +17,10 @@ class UMAEnergy(BaseEnergy):
     inference_settings = 'nitro', device = 'cuda', **kwargs):
     self.mlip = get_mlip(mlip, task_name, inference_settings, device)
 
+  @property
+  def calculator(self):
+    return self.mlip.calculator
+
   def get(self, data):
     try:
       import torch
