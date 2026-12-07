@@ -76,6 +76,29 @@ class LennardJonesRepulsion(BaseConstraint):
     else:
       raise NotImplementedError(f'Data style {data_style} not implemented')
 
+  def max_overlap(self, data, data_style = 'mt'):
+    """The largest rmin / r over the pairs of atoms (graph edges) of each
+    structure in the batch data, shape (S,): above 1 if and only if some
+    pair is closer than its (buffered) rmin, the test of hard_constraint,
+    but batched on the device. Structures without edges give 0."""
+    if data_style != 'mt':
+      raise NotImplementedError(f'Data style {data_style} not implemented')
+    try:
+      import torch
+    except ImportError as e:
+      raise ImportError('Error loading torch') from e
+    device = data.senders.device
+    if self.lj_rmins_t is None:
+      self.lj_rmins_t = torch.tensor(self.lj_rmins, device = device)
+    r = torch.norm(data.edge_features['vectors'], dim = 1)
+    rmins = self.lj_rmins_t[data.atomic_numbers[data.senders] - 1,
+      data.atomic_numbers[data.receivers] - 1].to(r.dtype)
+    n_edge = data.n_edge.to(device)
+    graph = torch.repeat_interleave(torch.arange(len(n_edge),
+      device = device), n_edge)
+    return torch.zeros(len(n_edge), dtype = r.dtype, device = device
+      ).scatter_reduce(0, graph, rmins / r, reduce = 'amax')
+
   def hard_constraint(self, structure: IStructure):
     for i in range(len(structure)):
       for j in range(i + 1, len(structure)):

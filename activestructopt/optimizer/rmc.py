@@ -3,6 +3,7 @@ from activestructopt.dataset.base import BaseDataset
 from activestructopt.objective.base import BaseObjective
 from activestructopt.optimizer.base import (BaseOptimizer, rms_distance,
   select_distinct, to_structure)
+from activestructopt.optimizer.torch_mt import auto_energy_scale
 from activestructopt.sampler.base import BaseSampler
 from activestructopt.constraint.base import BaseConstraint
 from activestructopt.energy.base import BaseEnergy
@@ -20,10 +21,15 @@ class _SurrogateObjective:
   positions (S, natoms, 3) and cells (S, 3, 3), without gradients: the
   objective of each model's predictions (after the nuisance fit, if its
   simulation has structure-wide nuisance parameters, see
-  BaseSimulation.get_nuisance) plus the soft constraints. Evaluated in
-  chunks, halved on running out of GPU memory."""
+  BaseSimulation.get_nuisance) plus the soft constraints and, for hybrid
+  RMC, energy_scale times the energy (eV) of energy_model. Also the largest
+  rmin / r of each structure over overlap_constraints (see
+  LennardJonesRepulsion.max_overlap; 0 without any), for the hard minimum
+  distance check. Evaluated in chunks, halved on running out of GPU
+  memory."""
   def __init__(self, models, dataset, objective, constraints, template,
-    device, batch_size):
+    device, batch_size, overlap_constraints = (), energy_model = None,
+    energy_scale = 0.0):
     self.models = models
     self.dataset = dataset
     self.objective = objective
@@ -31,17 +37,22 @@ class _SurrogateObjective:
     self.template = template
     self.device = device
     self.batch_size = batch_size
+    self.overlap_constraints = list(overlap_constraints)
+    self.energy_model = energy_model
+    self.energy_scale = energy_scale
     self.targets = [torch.tensor(target, device = device)
       for target in dataset.targets]
     self.nuisances = [getattr(dataset.simfuncs[m], 'get_nuisance',
       lambda device: None)(device) for m in range(len(models))]
 
   def __call__(self, pos, cell):
-    """Returns the objective of each model, (M, S), and the soft constraint
-    violation, (S,), with NaNs replaced by inf."""
+    """Returns the objective of each model, (M, S), the soft constraint
+    violation plus the scaled energy, (S,), and the largest rmin / r, (S,),
+    with NaNs replaced by inf."""
     M, S = len(self.models), pos.shape[0]
     objs = torch.empty((M, S), device = self.device)
     violations = torch.empty(S, device = self.device)
+    overlaps = torch.empty(S, device = self.device)
     start = 0
     while start < S:
       stop = min(start + self.batch_size, S)
@@ -61,9 +72,18 @@ class _SurrogateObjective:
           for constraint in self.constraints:
             chunk_violations += constraint.soft_constraint(batch,
               data_style = 'mt')
+          if self.energy_model is not None:
+            chunk_violations += self.energy_scale * self.energy_model.get(
+              batch).reshape(-1).to(chunk_violations.dtype)
+          chunk_overlaps = torch.zeros(stop - start, device = self.device)
+          for constraint in self.overlap_constraints:
+            chunk_overlaps = torch.maximum(chunk_overlaps,
+              constraint.max_overlap(batch, data_style = 'mt').to(
+              chunk_overlaps.dtype))
         objs[:, start:stop] = chunk_objs
         violations[start:stop] = chunk_violations
-        del batch, predictions, chunk_objs, chunk_violations
+        overlaps[start:stop] = chunk_overlaps
+        del batch, predictions, chunk_objs, chunk_violations, chunk_overlaps
         start = stop
       except RuntimeError as e:
         if not _is_oom(e):
@@ -72,15 +92,17 @@ class _SurrogateObjective:
         assert self.batch_size > 1, "Out of memory with only one structure"
         self.batch_size //= 2
     return (torch.nan_to_num(objs, nan = float('inf')),
-      torch.nan_to_num(violations, nan = float('inf')))
+      torch.nan_to_num(violations, nan = float('inf')),
+      torch.nan_to_num(overlaps, nan = float('inf')))
 
   def total(self, pos, cell):
     """The objective summed over the models plus the soft constraint
-    violation, (S,), and the per model objective with the violation shared
-    between the models, (M, S), as in TorchMT."""
-    objs, violations = self(pos, cell)
+    violation and scaled energy, (S,), the per model objective with those
+    shared between the models, (M, S), as in TorchMT, and the largest
+    rmin / r, (S,)."""
+    objs, violations, overlaps = self(pos, cell)
     objs = objs + violations / len(self.models)
-    return torch.sum(objs, dim = 0), objs
+    return torch.sum(objs, dim = 0), objs, overlaps
 
 @registry.register_optimizer("RMC")
 class RMC(BaseOptimizer):
@@ -98,7 +120,8 @@ class RMC(BaseOptimizer):
     anneal = 0.1, rmc_constraints = None, n_candidates = None,
     energy_model: BaseEnergy = None, relax = True, relax_fmax = 0.05,
     relax_steps = 500, relax_cell = None, min_distance = 0.25,
-    batch_size = 128, save_obj_values = False,
+    batch_size = 128, save_obj_values = False, hard_min_distance = True,
+    hybrid = False, energy_scale = 'auto', energy_scale_mult = 1.0,
     **kwargs) -> list[IStructure]:
     """Reverse Monte Carlo on the surrogate objective, followed by an
     energy relaxation of the best structures found. Returns up to N
@@ -156,6 +179,22 @@ class RMC(BaseOptimizer):
     neither are hard_only nor evaluate an MLIP (e.g. LennardJonesRepulsion,
     but not MLIPForces), since the soft constraint is evaluated at every
     step.
+
+    If hard_min_distance, a move that brings any pair of atoms closer than
+    its minimum distance (the buffered rmin of LennardJonesRepulsion, as in
+    its hard_constraint; not min_distance, which is between structures) is
+    rejected outright, whatever the objective. A chain whose start already
+    has such a pair may only move to states with a larger shortest
+    distance relative to rmin, until it has none, and only states without
+    such a pair are kept as its best.
+
+    If hybrid, the objective also includes energy_scale times the energy
+    (eV) of energy_model, so the chains sample the target fit and the
+    energy together (hybrid RMC, see the Metropolis step). energy_scale and
+    energy_scale_mult are as in TorchMT: 'auto' makes the scale
+    energy_scale_mult times MAD(objective) / MAD(energy) over the dataset
+    structures (see torch_mt.auto_energy_scale). The energy is then also
+    part of the objective that ranks the candidates (steps 2 and 3).
 
     2. Candidates: the best structure of each chain, best first, keeping
     up to n_candidates (default min(starts, 4 N)) that are at least
@@ -219,8 +258,32 @@ class RMC(BaseOptimizer):
     from_dataset = torch.tensor([(not random_starts) and j < dataset.N
       for j in range(starts)], device = device)
 
+    overlap_constraints = [c for c in constraints if hasattr(c,
+      'max_overlap')] if hard_min_distance else []
+    if hard_min_distance and not overlap_constraints:
+      print('WARNING: hard_min_distance needs a constraint with a minimum '
+        'distance (e.g. LennardJonesRepulsion); moves are not checked',
+        flush = True)
+
     surrogate = _SurrogateObjective(models, dataset, objective,
-      rmc_constraints, template, device, batch_size)
+      rmc_constraints, template, device, batch_size,
+      overlap_constraints = overlap_constraints)
+
+    if hybrid:
+      if energy_model is None:
+        raise ValueError('Hybrid RMC needs an energy_model')
+      if energy_scale == 'auto':
+        ratio = auto_energy_scale(models, dataset, objective, energy_model,
+          surrogate.nuisances, surrogate.targets, device)
+        if ratio is None:
+          raise ValueError('The auto energy scale of hybrid RMC could not be '
+            'computed from the dataset; give a numeric energy_scale')
+        scale = energy_scale_mult * ratio
+      else:
+        scale = energy_scale_mult * float(energy_scale)
+      surrogate.energy_model = energy_model
+      surrogate.energy_scale = scale
+      print(f'Hybrid RMC energy scale: {scale:.4g}', flush = True)
 
     pos = torch.stack([torch.tensor(s.cart_coords, dtype = torch.float32,
       device = device) for s in starting_structures])
@@ -231,9 +294,14 @@ class RMC(BaseOptimizer):
       device = 'cpu') if save_obj_values else None
 
     # 1. RMC
-    cur_obj, cur_objs = surrogate.total(pos, cell)
-    best_obj = torch.where(from_dataset, torch.full_like(cur_obj,
-      float('inf')), cur_obj)
+    cur_obj, cur_objs, cur_overlap = surrogate.total(pos, cell)
+    n_overlapping = int((cur_overlap > 1).sum())
+    if overlap_constraints and n_overlapping > 0:
+      print(f'RMC: {n_overlapping} of {starts} starts have atoms closer than '
+        'the minimum distance', flush = True)
+    best_obj = torch.where(from_dataset | (cur_overlap > 1),
+      torch.full_like(cur_obj, float('inf')), cur_obj)
+    total_overlap_rejected = 0
     best_pos, best_cell = pos.clone(), cell.clone()
     if save_obj_values:
       obj_values[:, 0, :] = cur_objs.cpu()
@@ -247,24 +315,42 @@ class RMC(BaseOptimizer):
         step_ratio * steps[0], steps[0], steps[1], steps[2], natoms)
       if not jacobian:
         log_jac = torch.zeros_like(log_jac)
-      new_obj, new_objs = surrogate.total(new_pos, new_cell)
+      new_obj, new_objs, new_overlap = surrogate.total(new_pos, new_cell)
       Δ = new_obj - cur_obj
+      # Hard minimum distance: no move may create a pair closer than its
+      # rmin (rmin / r > 1), or worsen the closest pair of a start that has
+      # one. This restricts the chain to the allowed configurations, as in
+      # the hard-sphere cutoffs of RMC (McGreevy, J. Phys.: Condens. Matter
+      # 13, R877 (2001)), which keeps detailed balance within them
+      allowed = new_overlap <= torch.clamp(cur_overlap, min = 1.0)
+      total_overlap_rejected += int((~allowed).sum())
 
       if T0 is None:
-        uphill = Δ[torch.isfinite(Δ) & (Δ > 0)]
+        uphill = Δ[allowed & torch.isfinite(Δ) & (Δ > 0)]
         T0 = float(torch.median(uphill)) / np.log(1 / uphill_accept) if (
           len(uphill) > 0) else 1e-8
         print(f'RMC auto temperature: T = {T0:.4g}', flush = True)
       Ti = T0 * anneal ** ((i - 1) / max(1, iters_per_start - 2))
 
       # Metropolis with the NPT Jacobian: min(1, exp(-Δ / T) J), as
-      # log u < -Δ / T + ln J (Frenkel & Smit, Section 5.4)
-      accept = torch.isfinite(new_obj) & (torch.log(torch.rand(starts,
-        device = device)) < -Δ / Ti + log_jac)
+      # log u < -Δ / T + ln J (Frenkel & Smit, Section 5.4).
+      #
+      # Hybrid RMC: the cost is the fit plus the energy, accepted with the
+      # Metropolis rule on the sum, as in HRMC (Opletal et al., Mol. Simul.
+      # 28, 927 (2002); Opletal et al., Comput. Phys. Commun. 178, 777
+      # (2008)): χ²_total = χ²_error + E / (k_B T_E), and a move is accepted
+      # with probability min(1, exp(-Δχ²_total)). Here the cost is
+      # L + w E (w = energy_scale, folded into the objective by
+      # _SurrogateObjective) at the annealed temperature T, so χ²_error
+      # corresponds to L / T and k_B T_E to T / w: annealing T cools the fit
+      # and energy terms together, keeping their ratio w fixed
+      accept = allowed & torch.isfinite(new_obj) & (torch.log(torch.rand(
+        starts, device = device)) < -Δ / Ti + log_jac)
       pos = torch.where(accept[:, None, None], new_pos, pos)
       cell = torch.where(accept[:, None, None], new_cell, cell)
       cur_obj = torch.where(accept, new_obj, cur_obj)
       cur_objs = torch.where(accept[None, :], new_objs, cur_objs)
+      cur_overlap = torch.where(accept, new_overlap, cur_overlap)
 
       # Acceptance of each move type, in the adaptation window and overall
       proposed = torch.bincount(move, minlength = 3).float()
@@ -289,7 +375,7 @@ class RMC(BaseOptimizer):
             f'{name} {s:.4g}' for name, s, p in zip(move_names, steps,
             move_probs.tolist()) if p > 0), flush = True)
 
-      improved = accept & (cur_obj < best_obj)
+      improved = accept & (cur_overlap <= 1) & (cur_obj < best_obj)
       best_obj = torch.where(improved, cur_obj, best_obj)
       best_pos = torch.where(improved[:, None, None], pos, best_pos)
       best_cell = torch.where(improved[:, None, None], cell, best_cell)
@@ -300,8 +386,11 @@ class RMC(BaseOptimizer):
         finite = best_obj[torch.isfinite(best_obj)]
         acceptance = ', '.join(f'{name} {float(a / p):.3f}' for name, a, p in
           zip(move_names, total_accepted, total_proposed) if p > 0)
+        overlap_note = (f', minimum distance rejections '
+          f'{total_overlap_rejected / (i * starts):.3f}'
+          ) if overlap_constraints else ''
         print(f'RMC step {i}/{iters_per_start - 1}: T = {Ti:.4g}, '
-          f'acceptance ({acceptance}), best objective '
+          f'acceptance ({acceptance}){overlap_note}, best objective '
           + (f'{float(finite.min()):.4g}, median '
           f'{float(finite.median()):.4g}' if len(finite) else 'none'),
           flush = True)
@@ -366,7 +455,7 @@ class RMC(BaseOptimizer):
         device = device) for s in candidates])
       r_cell = torch.stack([torch.tensor(s.lattice.matrix,
         dtype = torch.float32, device = device) for s in candidates])
-      r_obj, _ = surrogate.total(r_pos, r_cell)
+      r_obj, _, _ = surrogate.total(r_pos, r_cell)
       for s, o in zip(candidates, r_obj.tolist()):
         j = starts_of[id(s)]
         print(f'  chain {j}: objective {float(best_obj[j]):.4g} -> '
