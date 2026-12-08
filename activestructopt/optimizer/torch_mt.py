@@ -1,7 +1,8 @@
 from activestructopt.model.base import BaseModel
 from activestructopt.dataset.base import BaseDataset
 from activestructopt.objective.base import BaseObjective
-from activestructopt.optimizer.base import BaseOptimizer, BestPerStart
+from activestructopt.optimizer.base import (BaseOptimizer, BestPerStart,
+  alloc_retries)
 from activestructopt.sampler.base import BaseSampler
 from activestructopt.constraint.base import BaseConstraint
 from activestructopt.energy.base import BaseEnergy
@@ -174,6 +175,7 @@ class TorchMT(BaseOptimizer):
 
     for i in range(iters_per_start):
       predicted = False
+      retries = alloc_retries(device)
       while not predicted:
         try:
           for k in range(2 ** (orig_split - split)):
@@ -268,6 +270,13 @@ class TorchMT(BaseOptimizer):
             assert split >= 0, "Out of memory with only one structure"
           else:
             raise e
+      # The iteration succeeded, but only after the allocator freed its cache
+      # and retried: smaller groups of starts from now on
+      if alloc_retries(device) > retries and split > 0:
+        split -= 1
+        torch.cuda.empty_cache()
+        print(f'TorchMT: the GPU allocator had to retry, so the starts are '
+          f'now optimized in groups of {2 ** split}', flush = True)
 
     del targets, data_pos, data_cell, nuisance_params
 

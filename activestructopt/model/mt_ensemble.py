@@ -11,6 +11,7 @@ from functools import cache
 from types import SimpleNamespace
 from typing import Literal
 import copy
+import gc
 
 @cache
 def _mt_extensions():
@@ -123,6 +124,199 @@ def _mt_extensions():
     NodeVectorPropertyConfig = NodeVectorPropertyConfig,
     ORBNodeVectorBackboneConfig = ORBNodeVectorBackboneConfig,
   )
+
+class _NeighborListCache:
+  """Verlet (skin) neighbor lists of a fixed set of structures, each with a
+  key (e.g. the RMC chain index), for the radius graphs of MTEnsemble.
+
+  The graph of a structure (as orb_models' compute_pbc_radius_graph builds
+  it: for each atom, its max_num_neighbors nearest other atoms or periodic
+  images within the radius) is found from candidates: at a build, every
+  atom or image within min(radius, d_K) + skin of each atom, with d_K the
+  distance of its K = max_num_neighbors-th nearest neighbor. While no atom
+  has moved more than δ <= skin / 4 from the build, at the same cell, every
+  pair distance has changed by at most 2δ, so the K-th nearest neighbor is
+  within d_K + 2δ, and every current neighbor was within min(radius, d_K) +
+  4δ at the build: the candidates contain the current graph, which is
+  found from them by recomputing their vectors and keeping the K nearest
+  within the radius, as orb_models does. Any cell change rebuilds the
+  list, since it moves the periodic images. The graphs of all reused lists
+  in a batch are found together.
+
+  The first few reused graphs are checked against a build from scratch,
+  and on a mismatch the cache is turned off (every graph is then built
+  from scratch)."""
+  def __init__(self, model, skin, slack = 3, checks = 3):
+    self.model = model
+    self.skin = float(skin)
+    self.radius = float(model.hp.model.system.radius)
+    self.K = int(model.hp.model.system.max_num_neighbors)
+    # Most candidates per atom at a build; a build that reaches this many
+    # within an atom's candidate distance is not cached
+    self.n_candidates = slack * self.K
+    self.entries = {}
+    self.enabled = True
+    self.checks_left = checks
+    self.builds = 0
+    self.reuses = 0
+    self.uncached = 0
+
+  def summary(self):
+    return (f'neighbor lists: {self.builds} built, {self.reuses} graphs '
+      f'from them, {self.uncached} built without a list' + (
+      '' if self.enabled else ' (turned off after a mismatch)'))
+
+  def _radius_graph(self, positions, cell, radius, max_neighbors):
+    from orb_models.forcefield import featurization_utilities as feat_util
+    pbc = torch.tensor([True, True, True], device = self.model.device)
+    wrapped = feat_util.map_to_pbc_cell(positions, cell)
+    edge_index, vectors, unit_shifts = feat_util.compute_pbc_radius_graph(
+      positions = wrapped, cell = cell, pbc = pbc, radius = radius,
+      max_number_neighbors = max_neighbors,
+      float_dtype = torch.get_default_dtype(), device = self.model.device)
+    return wrapped, edge_index, vectors, unit_shifts
+
+  def fresh(self, positions, cell):
+    """The graph built from scratch, as pos_cell_to_atom_graphs builds it:
+    the wrapped positions, edge index, vectors and unit shifts."""
+    return self._radius_graph(positions, cell, self.radius, self.K)
+
+  def _build(self, positions, cell):
+    """The neighbor list of a structure, or None if its candidates could be
+    incomplete."""
+    wrapped, edge_index, vectors, unit_shifts = self._radius_graph(
+      positions, cell, self.radius + self.skin, self.n_candidates)
+    n = len(positions)
+    device = positions.device
+    senders, receivers = edge_index[0], edge_index[1]
+    dist = vectors.detach().to(torch.float64).norm(dim = -1)
+    counts = torch.bincount(senders, minlength = n)
+    C = max(1, int(counts.max()))
+    first = torch.cumsum(counts, 0) - counts
+    col = torch.arange(len(senders), device = device) - first[senders]
+    recv = torch.zeros((n, C), dtype = torch.long, device = device)
+    offsets = torch.zeros((n, C, 3), dtype = unit_shifts.dtype,
+      device = device)
+    cand_dist = torch.full((n, C), float('inf'), dtype = torch.float64,
+      device = device)
+    recv[senders, col] = receivers
+    offsets[senders, col] = unit_shifts
+    cand_dist[senders, col] = dist
+    sorted_dist = torch.sort(cand_dist, dim = 1).values
+    d_K = sorted_dist[:, self.K - 1] if C >= self.K else torch.full((n,),
+      float('inf'), dtype = torch.float64, device = device)
+    threshold = torch.clamp(d_K, max = self.radius) + self.skin
+    # An atom whose candidates reached the cap might have more within its
+    # threshold than were found
+    if bool(((counts >= self.n_candidates) & (sorted_dist[:, -1]
+      <= threshold)).any()):
+      return None
+    # Integer shifts that wrapped the positions into the cell, so that the
+    # vectors stay consistent with the candidates' image offsets
+    wrap = torch.round(torch.linalg.solve(cell.T, (positions - wrapped).T).T)
+    return {'pos0': positions.clone(), 'cell0': cell.clone(),
+      'wrap': wrap.to(positions.dtype), 'recv': recv, 'offsets': offsets,
+      'valid': cand_dist <= threshold[:, None]}
+
+  def graphs(self, pos, cell, ids):
+    """The graph of each structure (positions (natoms, 3) and cells (3, 3),
+    as lists), as fresh() would return it, from the neighbor list of its key
+    in ids where possible."""
+    out = [None] * len(pos)
+    if not self.enabled:
+      self.uncached += len(pos)
+      return [self.fresh(p, c) for p, c in zip(pos, cell)]
+
+    # Which existing lists can be reused: same cell, small displacements
+    # (checked for all structures at once, with one synchronization)
+    reuse, existing = [], []
+    have = [i for i in range(len(pos)) if ids[i] in self.entries]
+    if have:
+      entries = [self.entries[ids[i]] for i in have]
+      c_now = torch.stack([cell[i].detach() for i in have])
+      c_old = torch.stack([e['cell0'] for e in entries])
+      p_now = torch.stack([pos[i].detach() for i in have])
+      p_old = torch.stack([e['pos0'] for e in entries])
+      ok = (c_now == c_old).flatten(1).all(1) & ((p_now - p_old).norm(
+        dim = -1).amax(1) <= self.skin / 4)
+      existing = [i for i, k in zip(have, ok.tolist()) if k]
+    reuse = list(existing)
+    for i in range(len(pos)):
+      if i in reuse:
+        continue
+      built = self._build(pos[i].detach(), cell[i].detach())
+      if built is None:
+        self.entries.pop(ids[i], None)
+        out[i] = self.fresh(pos[i], cell[i])
+        self.uncached += 1
+      else:
+        self.entries[ids[i]] = built
+        self.builds += 1
+        reuse.append(i)
+    if not reuse:
+      return out
+
+    entries = [self.entries[ids[i]] for i in reuse]
+    B, n = len(reuse), entries[0]['recv'].shape[0]
+    C = max(e['recv'].shape[1] for e in entries)
+    pad = lambda x, value: torch.nn.functional.pad(x, (0, C - x.shape[1]),
+      value = value) if x.dim() == 2 else torch.nn.functional.pad(x,
+      (0, 0, 0, C - x.shape[1]), value = value)
+    recv = torch.stack([pad(e['recv'], 0) for e in entries])
+    offsets = torch.stack([pad(e['offsets'], 0.0) for e in entries])
+    valid = torch.stack([pad(e['valid'], False) for e in entries])
+    P = torch.stack([pos[i] for i in reuse])
+    L = torch.stack([cell[i] for i in reuse])
+    wrap = torch.stack([e['wrap'] for e in entries])
+
+    # Positions in the frame of each build, and the candidates' vectors
+    pw = P - wrap @ L
+    recv_pos = torch.gather(pw, 1, recv.reshape(B, -1, 1).expand(-1, -1, 3)
+      ).reshape(B, n, C, 3)
+    vectors = recv_pos + torch.einsum('bnci,bij->bncj', offsets.to(L.dtype),
+      L) - pw[:, :, None, :]
+    dist = vectors.detach().to(torch.float64).norm(dim = -1).masked_fill(
+      ~valid, float('inf'))
+    k = min(self.K, C)
+    d_k, idx = torch.topk(dist, k, dim = -1, largest = False, sorted = True)
+    # As orb_models' knn_brute_force
+    keep = d_k < self.radius + 1e-6
+    senders_all = torch.arange(n, device = P.device)[:, None].expand(n, k)
+    for b, i in enumerate(reuse):
+      kb, ib = keep[b], idx[b]
+      edge_index = torch.stack((senders_all[kb],
+        torch.gather(recv[b], 1, ib)[kb]))
+      ib3 = ib[..., None].expand(-1, -1, 3)
+      out[i] = (pw[b], edge_index, torch.gather(vectors[b], 1, ib3)[kb],
+        torch.gather(offsets[b], 1, ib3)[kb])
+    self.reuses += len(reuse)
+
+    if self.checks_left > 0:
+      i = existing[0] if existing else reuse[0]
+      self.checks_left -= 1
+      if not self._same_graph(out[i], self.fresh(pos[i], cell[i])):
+        print('WARNING: a graph from a neighbor list differs from the graph '
+          'built from scratch, so the neighbor lists are turned off',
+          flush = True)
+        self.enabled = False
+        self.entries = {}
+        self.uncached += len(pos)
+        return [self.fresh(p, c) for p, c in zip(pos, cell)]
+    return out
+
+  @staticmethod
+  def _same_graph(a, b, tol = 1e-4):
+    """Whether two graphs have the same edges (sender, receiver and length;
+    the image offsets may differ by the wrapping of the positions)."""
+    def edges(graph):
+      _, edge_index, vectors, _ = graph
+      key = (edge_index[0] * 100000 + edge_index[1]).to(torch.float64)
+      length = vectors.detach().to(torch.float64).norm(dim = -1)
+      order = torch.argsort(key * 1e6 + length)
+      return key[order], length[order]
+    (ka, la), (kb, lb) = edges(a), edges(b)
+    return ka.shape == kb.shape and bool((ka == kb).all()) and bool(
+      ((la - lb).abs() <= tol).all())
 
 def torch_cell_to_cellpar(cell):
   cellpar = torch.zeros(6, dtype = cell.dtype, device = cell.device)
@@ -287,12 +481,27 @@ class MTEnsemble(BaseModel):
       backbones[i] = model.backbone
       output_heads[i] = model.output_heads['spectra']
       self.collate_fn = model.collate_fn
+      # The trainer keeps the optimizer state and other GPU tensors of this
+      # fold, in reference cycles that only the garbage collector frees.
+      # collate_fn is bound to the model, which keeps it alive, so its link to
+      # the trainer is cut as well
+      try:
+        model.trainer = None
+      except Exception:
+        pass
+      del tune_output, model
+      gc.collect()
+      torch.cuda.empty_cache()
 
     self.backbone_params, self.backbone_buffers = stack_module_state(backbones)
     self.backbone_base = copy.deepcopy(backbones[0]).to('meta')
     self.output_params, self.output_buffers = stack_module_state(output_heads)
     self.output_head_base = copy.deepcopy(output_heads[0]).to('meta')
-    
+    # stack_module_state copied the parameters, so the fold models are freed
+    del backbones, output_heads
+    gc.collect()
+    torch.cuda.empty_cache()
+
     gnn_mae, _, _ = self.set_scalar_calibration(dataset)
 
     return gnn_mae, [], [{} for _ in range(self.k)]
@@ -305,13 +514,28 @@ class MTEnsemble(BaseModel):
       self.device) for struct in structures]
     return self.batch_pos_cell(pos, cell, structures[0])
 
-  def batch_pos_cell(self, pos, cell, starting_struct):
-    atom_graphs = [self.pos_cell_to_atom_graphs(pos[i], cell[i], 
-      starting_struct) for i in range(len(pos))]
+  def graph_cache(self, skin):
+    """A neighbor list cache for batch_pos_cell, with a skin of skin (Å)
+    (see _NeighborListCache)."""
+    return _NeighborListCache(self, skin)
+
+  def batch_pos_cell(self, pos, cell, starting_struct, graph_cache = None,
+    ids = None):
+    """The batch of the structures with positions pos and cells cell (lists
+    of tensors) and the atoms of starting_struct. With a graph_cache (see
+    graph_cache) and the key of each structure in ids, the radius graphs
+    come from the cache's neighbor lists; they are the same either way."""
+    graphs = graph_cache.graphs(pos, cell, ids) if (
+      graph_cache is not None and ids is not None) else [None] * len(pos)
+    atom_graphs = [self.pos_cell_to_atom_graphs(pos[i], cell[i],
+      starting_struct, graph = graphs[i]) for i in range(len(pos))]
     return self.collate_fn(atom_graphs)
 
-  def pos_cell_to_atom_graphs(self, positions, cell, starting_struct: Structure, 
-      wrap = True, edge_method = None, half_supercell = None,):
+  def pos_cell_to_atom_graphs(self, positions, cell, starting_struct: Structure,
+      wrap = True, edge_method = None, half_supercell = None, graph = None):
+    """graph, if given, is the (positions, edge index, vectors, unit shifts)
+    of the radius graph, as from _NeighborListCache, instead of building
+    it."""
     from orb_models.forcefield import featurization_utilities as feat_util
     from orb_models.forcefield.base import AtomGraphs
     output_dtype = torch.get_default_dtype()
@@ -324,20 +548,24 @@ class MTEnsemble(BaseModel):
     pbc = torch.from_numpy(np.array([True, True, True])).to(self.device)
 
     lattice = torch_cell_to_cellpar(cell)
-    if wrap and (torch.any(cell != 0) and torch.any(pbc)):
-      positions = feat_util.map_to_pbc_cell(positions, cell)
+    if graph is not None:
+      positions, edge_index, edge_vectors, unit_shifts = graph
+    else:
+      if wrap and (torch.any(cell != 0) and torch.any(pbc)):
+        positions = feat_util.map_to_pbc_cell(positions, cell)
 
-    edge_index, edge_vectors, unit_shifts = feat_util.compute_pbc_radius_graph(
-      positions = positions,
-      cell = cell,
-      pbc = pbc,
-      radius = self.hp.model.system.radius,
-      max_number_neighbors = max_num_neighbors,
-      edge_method = edge_method,
-      half_supercell = half_supercell,
-      float_dtype = graph_construction_dtype,
-      device = self.device,
-    )
+      edge_index, edge_vectors, unit_shifts = (
+        feat_util.compute_pbc_radius_graph(
+        positions = positions,
+        cell = cell,
+        pbc = pbc,
+        radius = self.hp.model.system.radius,
+        max_number_neighbors = max_num_neighbors,
+        edge_method = edge_method,
+        half_supercell = half_supercell,
+        float_dtype = graph_construction_dtype,
+        device = self.device,
+      ))
     senders, receivers = edge_index[0], edge_index[1]
 
     node_feats = {

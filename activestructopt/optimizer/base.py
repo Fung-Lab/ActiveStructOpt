@@ -22,6 +22,16 @@ class BaseOptimizer(ABC):
     saved objective values (or None)."""
     pass
 
+def alloc_retries(device):
+  """The number of times the CUDA caching allocator of device has failed an
+  allocation, freed its cache and retried (0 off the GPU). A retry is not an
+  error, so it does not reach the out of memory handlers, but each one
+  synchronizes the device and frees every cached block, so a batch size that
+  causes them every step is much slower than a smaller one."""
+  if not (torch.cuda.is_available() and torch.device(device).type == 'cuda'):
+    return 0
+  return torch.cuda.memory_stats(device).get('num_alloc_retries', 0)
+
 def rms_distance(s1: IStructure, s2: IStructure):
   """RMS distance (Å) between corresponding sites of two structures with the
   same species in the same order, using each structure's own lattice, after
