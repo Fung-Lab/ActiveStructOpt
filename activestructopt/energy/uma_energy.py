@@ -27,11 +27,11 @@ class UMAEnergy(BaseEnergy):
     except ImportError as e:
       raise ImportError('Error loading torch') from e
 
-    energies = []
-    for pos, numbers, cell in mt_systems(data):
-      atoms = to_atoms(pos, numbers, cell)
-      results = self.mlip.calculate(atoms)
-      energies.append(attach_gradient(results['energy'], pos, cell,
-        -results['forces'],
-        cell_gradient(atoms, results) if cell.requires_grad else None))
-    return torch.stack(energies)
+    systems = mt_systems(data)
+    atoms_list = [to_atoms(pos, numbers, cell)
+      for pos, numbers, cell in systems]
+    # One batched MLIP call for the whole batch (see MLIP.calculate_many)
+    results = self.mlip.calculate_many(atoms_list)
+    return torch.stack([attach_gradient(r['energy'], pos, cell, -r['forces'],
+      cell_gradient(atoms, r) if cell.requires_grad else None)
+      for (pos, _, cell), atoms, r in zip(systems, atoms_list, results)])

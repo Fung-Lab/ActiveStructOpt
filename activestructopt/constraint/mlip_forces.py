@@ -33,8 +33,13 @@ class MLIPForces(BaseConstraint):
         import torch
       except ImportError as e:
         raise ImportError('Error loading torch') from e
+      systems = mt_systems(data)
+      # Evaluate the whole batch in one MLIP call (see MLIP.calculate_many),
+      # so that _mt_penalty finds each structure in the cache
+      self.mlip.calculate_many([to_atoms(pos, numbers, cell)
+        for pos, numbers, cell in systems])
       return torch.stack([self._mt_penalty(pos, numbers, cell)
-        for pos, numbers, cell in mt_systems(data)])
+        for pos, numbers, cell in systems])
     else:
       raise NotImplementedError(f'Data style {data_style} not implemented')
 
