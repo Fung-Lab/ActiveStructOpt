@@ -1119,6 +1119,30 @@ class EXAFSNuisance:
     sse = torch.nan_to_num(sse, nan = float('inf'))
     return grid[torch.argmin(sse, dim = -1)]
 
+  @torch.no_grad()
+  def local_search(self, chi, target, dE0, window):
+    """grid_search restricted to the points dE0 + n * grid_step, |n| <=
+    window / grid_step (window in eV), within the bounds, for each spectrum
+    in chi, of shape (..., nraw), from its previous ΔE0 dE0, of shape
+    chi.shape[:-1]. A dE0 on the grid stays on it. Where dE0 is NaN, the
+    full grid search."""
+    dE0 = dE0.to(device = chi.device, dtype = torch.float64)
+    full = ~torch.isfinite(dE0)
+    step = (self.dE0_grid[1] - self.dE0_grid[0]).item()
+    n = max(0, int(round(window / step)))
+    offsets = step * torch.arange(-n, n + 1, dtype = torch.float64,
+      device = chi.device)
+    grid = torch.clamp(torch.where(full, 0.0, dE0).unsqueeze(-1) + offsets,
+      self.lower, self.upper)
+    fit, _, _ = self.fitted(chi.unsqueeze(-2), target, grid)
+    sse = ((fit.to(torch.float64) - target.to(torch.float64)) ** 2).sum(-1)
+    sse = torch.nan_to_num(sse, nan = float('inf'))
+    best = torch.gather(grid, -1, torch.argmin(sse, dim = -1,
+      keepdim = True)).squeeze(-1)
+    if full.any():
+      best[full] = self.grid_search(chi[full], target).to(best.dtype)
+    return best
+
   # Interface used by the optimizer, for predictions of shape (2, N, nraw)
   # (mean and standard deviation over the ensemble) and per-structure
   # parameters of shape (N, n_params)
@@ -1129,6 +1153,16 @@ class EXAFSNuisance:
     shape (N, n_params)."""
     return self.grid_search(prediction[0].detach(), target).to(
       prediction.dtype).unsqueeze(-1)
+
+  @torch.no_grad()
+  def local_params(self, prediction, target, params, window):
+    """ΔE0 of each structure refit from its previous value, params of shape
+    (N, n_params), by local_search on the mean prediction within window
+    (eV), shape (N, n_params). Rows of params that are NaN get the full grid
+    search. The amplitude and background need no previous value, since they
+    are solved exactly for each ΔE0 (see apply)."""
+    return self.local_search(prediction[0].detach(), target, params[:, 0],
+      window).to(prediction.dtype).unsqueeze(-1)
 
   def apply(self, prediction, target, params):
     """The mean and standard deviation of the predictions, (2, N, nraw),

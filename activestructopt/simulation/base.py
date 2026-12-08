@@ -36,5 +36,7 @@ class BaseSimulation(ABC):
     model. The model is then trained on the raw spectra, and the optimizer
     fits these parameters for each start alongside the structure, through
     n_params, default_lr, initial_params(prediction, target),
-    apply(prediction, target, params) and project_(params)."""
+    apply(prediction, target, params) and project_(params), and optionally
+    local_params(prediction, target, params, window), a refit from previous
+    parameters (used by RMC to carry them along each chain)."""
     return None

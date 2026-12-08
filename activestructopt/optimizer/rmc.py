@@ -2,7 +2,7 @@ from activestructopt.model.base import BaseModel
 from activestructopt.dataset.base import BaseDataset
 from activestructopt.objective.base import BaseObjective
 from activestructopt.optimizer.base import (BaseOptimizer, rms_distance,
-  select_distinct, to_structure)
+  select_distinct, to_structure, alloc_retries)
 from activestructopt.optimizer.torch_mt import auto_energy_scale
 from activestructopt.sampler.base import BaseSampler
 from activestructopt.constraint.base import BaseConstraint
@@ -26,10 +26,22 @@ class _SurrogateObjective:
   rmin / r of each structure over overlap_constraints (see
   LennardJonesRepulsion.max_overlap; 0 without any), for the hard minimum
   distance check. Evaluated in chunks, halved on running out of GPU
-  memory."""
+  memory, or when a chunk makes the CUDA caching allocator free its cache
+  and retry an allocation (see optimizer.base.alloc_retries), which is not
+  an error but is slow.
+
+  The nuisance parameters are found by the nuisance's full search (e.g.
+  the ΔE0 grid search of EXAFS), or, given the parameters of a previous
+  state of each structure and a nuisance_window, refit from those by the
+  nuisance's local_params (if it has one).
+
+  graph_cache, if given, is a neighbor list cache of the model (see
+  MTEnsemble.graph_cache), used for the structures given ids (e.g. the RMC
+  chain of each), so their graphs are only rebuilt when they have moved
+  far enough from the last build."""
   def __init__(self, models, dataset, objective, constraints, template,
     device, batch_size, overlap_constraints = (), energy_model = None,
-    energy_scale = 0.0):
+    energy_scale = 0.0, nuisance_window = None, graph_cache = None):
     self.models = models
     self.dataset = dataset
     self.objective = objective
@@ -40,32 +52,51 @@ class _SurrogateObjective:
     self.overlap_constraints = list(overlap_constraints)
     self.energy_model = energy_model
     self.energy_scale = energy_scale
+    self.nuisance_window = nuisance_window
+    self.graph_cache = graph_cache
     self.targets = [torch.tensor(target, device = device)
       for target in dataset.targets]
     self.nuisances = [getattr(dataset.simfuncs[m], 'get_nuisance',
       lambda device: None)(device) for m in range(len(models))]
 
-  def __call__(self, pos, cell):
+  def __call__(self, pos, cell, params = None, ids = None):
     """Returns the objective of each model, (M, S), the soft constraint
     violation plus the scaled energy, (S,), and the largest rmin / r, (S,),
-    with NaNs replaced by inf."""
+    with NaNs replaced by inf, and the fitted nuisance parameters of each
+    model, (S, n_params), or None for a model without them. params is None
+    or, for each model, None or the nuisance parameters (S, n_params) of a
+    previous state of each structure to refit from (rows of NaN get the
+    full search). ids, if given with a graph_cache, are the keys of the
+    structures in the cache."""
     M, S = len(self.models), pos.shape[0]
     objs = torch.empty((M, S), device = self.device)
     violations = torch.empty(S, device = self.device)
     overlaps = torch.empty(S, device = self.device)
+    fitted = [None if nu is None else torch.empty((S, nu.n_params),
+      dtype = torch.float64, device = self.device) for nu in self.nuisances]
     start = 0
     while start < S:
       stop = min(start + self.batch_size, S)
+      retries = alloc_retries(self.device)
       try:
         with torch.no_grad():
+          graph_kwargs = {'graph_cache': self.graph_cache,
+            'ids': list(ids[start:stop])} if (self.graph_cache is not None
+            and ids is not None) else {}
           batch = self.models[0].batch_pos_cell(list(pos[start:stop]),
-            list(cell[start:stop]), self.template)
+            list(cell[start:stop]), self.template, **graph_kwargs)
           predictions = [self.models[m].predict(batch, prepared = True,
             mask = self.dataset.simfuncs[m].mask) for m in range(M)]
           for m, nu in enumerate(self.nuisances):
             if nu is not None:
-              predictions[m] = nu.apply(predictions[m], self.targets[m],
-                nu.initial_params(predictions[m], self.targets[m]))
+              prev = None if (params is None or params[m] is None or
+                not self.nuisance_window or not hasattr(nu, 'local_params')
+                ) else params[m][start:stop]
+              p = nu.initial_params(predictions[m], self.targets[m]) if (
+                prev is None) else nu.local_params(predictions[m],
+                self.targets[m], prev, self.nuisance_window)
+              fitted[m][start:stop] = p
+              predictions[m] = nu.apply(predictions[m], self.targets[m], p)
           chunk_objs, _ = self.objective.get(predictions, self.targets,
             device = self.device, N = stop - start, M = M)
           chunk_violations = torch.zeros(stop - start, device = self.device)
@@ -85,6 +116,13 @@ class _SurrogateObjective:
         overlaps[start:stop] = chunk_overlaps
         del batch, predictions, chunk_objs, chunk_violations, chunk_overlaps
         start = stop
+        # The chunk succeeded, but only after the allocator freed its cache
+        # and retried: smaller chunks from now on
+        if alloc_retries(self.device) > retries and self.batch_size > 1:
+          self.batch_size //= 2
+          torch.cuda.empty_cache()
+          print(f'RMC: the GPU allocator had to retry, so the batch size is '
+            f'now {self.batch_size}', flush = True)
       except RuntimeError as e:
         if not _is_oom(e):
           raise e
@@ -93,16 +131,19 @@ class _SurrogateObjective:
         self.batch_size //= 2
     return (torch.nan_to_num(objs, nan = float('inf')),
       torch.nan_to_num(violations, nan = float('inf')),
-      torch.nan_to_num(overlaps, nan = float('inf')))
+      torch.nan_to_num(overlaps, nan = float('inf')), fitted)
 
-  def total(self, pos, cell):
+  def total(self, pos, cell, params = None, return_params = False,
+    ids = None):
     """The objective summed over the models plus the soft constraint
     violation and scaled energy, (S,), the per model objective with those
     shared between the models, (M, S), as in TorchMT, and the largest
-    rmin / r, (S,)."""
-    objs, violations, overlaps = self(pos, cell)
+    rmin / r, (S,), and, if return_params, the fitted nuisance parameters
+    (see __call__, also for params and ids)."""
+    objs, violations, overlaps, fitted = self(pos, cell, params, ids)
     objs = objs + violations / len(self.models)
-    return torch.sum(objs, dim = 0), objs, overlaps
+    out = (torch.sum(objs, dim = 0), objs, overlaps)
+    return out + (fitted,) if return_params else out
 
 @registry.register_optimizer("RMC")
 class RMC(BaseOptimizer):
@@ -122,6 +163,7 @@ class RMC(BaseOptimizer):
     relax_steps = 500, relax_cell = None, min_distance = 0.25,
     batch_size = 128, save_obj_values = False, hard_min_distance = True,
     hybrid = False, energy_scale = 'auto', energy_scale_mult = 1.0,
+    nuisance_window = 5.0, nuisance_regrid = 50, graph_skin = 2.0,
     **kwargs) -> list[IStructure]:
     """Reverse Monte Carlo on the surrogate objective, followed by an
     energy relaxation of the best structures found. Returns up to N
@@ -174,11 +216,33 @@ class RMC(BaseOptimizer):
     though at the low T reached by annealing the objective dominates
     either way. The objective is the surrogate objective summed over the models
     (with each simulation's nuisance parameters, e.g. ΔE0 of EXAFS, refit
-    to every proposal) plus the soft constraints of rmc_constraints: the
+    to every proposal, see below) plus the soft constraints of
+    rmc_constraints: the
     names of the constraint classes to use, by default all those that
     neither are hard_only nor evaluate an MLIP (e.g. LennardJonesRepulsion,
     but not MLIPForces), since the soft constraint is evaluated at every
     step.
+
+    The nuisance parameters are found by the full search (the ΔE0 grid
+    search of EXAFS) for the starts, and stored with each chain's current
+    state. If nuisance_window (eV for ΔE0) is nonzero, a proposal's
+    parameters are then refit from those of its chain's current state by a
+    local search within nuisance_window (see EXAFSNuisance.local_params),
+    and kept with the state if the move is accepted. The amplitude and
+    background of EXAFS are solved exactly for each ΔE0, so only ΔE0 is
+    carried along. Volume moves, which shift the best ΔE0 the most (ΔE0
+    and the path lengths are strongly correlated), and every proposal at
+    every nuisance_regrid-th step (if nonzero) get the full search instead,
+    so a chain does not stay on a ΔE0 branch that is no longer the best.
+    Since the objective of a state then depends a little on the chain's
+    path, this is a heuristic on top of the Metropolis rule; with
+    nuisance_window = 0 every proposal gets the full search.
+
+    If graph_skin (Å) is nonzero and the model keeps neighbor lists (see
+    MTEnsemble.graph_cache), each chain's radius graph is found from a
+    neighbor list built with a skin of graph_skin, and only rebuilt when the
+    cell changes or an atom moves more than graph_skin / 4 from the last
+    build. The graphs are the same as those built from scratch.
 
     If hard_min_distance, a move that brings any pair of atoms closer than
     its minimum distance (the buffered rmin of LennardJonesRepulsion, as in
@@ -267,7 +331,14 @@ class RMC(BaseOptimizer):
 
     surrogate = _SurrogateObjective(models, dataset, objective,
       rmc_constraints, template, device, batch_size,
-      overlap_constraints = overlap_constraints)
+      overlap_constraints = overlap_constraints,
+      nuisance_window = nuisance_window,
+      graph_cache = models[0].graph_cache(graph_skin) if (graph_skin and
+      hasattr(models[0], 'graph_cache')) else None)
+    # The key of each chain in the graph cache
+    chain_ids = list(range(starts))
+    local_nuisance = bool(nuisance_window) and any(nu is not None and
+      hasattr(nu, 'local_params') for nu in surrogate.nuisances)
 
     if hybrid:
       if energy_model is None:
@@ -294,7 +365,10 @@ class RMC(BaseOptimizer):
       device = 'cpu') if save_obj_values else None
 
     # 1. RMC
-    cur_obj, cur_objs, cur_overlap = surrogate.total(pos, cell)
+    # The full nuisance search for the starts; their parameters are then
+    # carried along each chain
+    cur_obj, cur_objs, cur_overlap, cur_params = surrogate.total(pos, cell,
+      return_params = True, ids = chain_ids)
     n_overlapping = int((cur_overlap > 1).sum())
     if overlap_constraints and n_overlapping > 0:
       print(f'RMC: {n_overlapping} of {starts} starts have atoms closer than '
@@ -315,7 +389,17 @@ class RMC(BaseOptimizer):
         step_ratio * steps[0], steps[0], steps[1], steps[2], natoms)
       if not jacobian:
         log_jac = torch.zeros_like(log_jac)
-      new_obj, new_objs, new_overlap = surrogate.total(new_pos, new_cell)
+      # Nuisance parameters refit from those of the current states, except
+      # for volume moves and at the regrid steps (NaN: the full search)
+      prev_params = None
+      if local_nuisance:
+        full = (move == 1)
+        if nuisance_regrid and i % nuisance_regrid == 0:
+          full = torch.ones_like(full)
+        prev_params = [None if p is None else torch.where(full[:, None],
+          torch.full_like(p, float('nan')), p) for p in cur_params]
+      new_obj, new_objs, new_overlap, new_params = surrogate.total(new_pos,
+        new_cell, prev_params, return_params = True, ids = chain_ids)
       Δ = new_obj - cur_obj
       # Hard minimum distance: no move may create a pair closer than its
       # rmin (rmin / r > 1), or worsen the closest pair of a start that has
@@ -351,6 +435,8 @@ class RMC(BaseOptimizer):
       cur_obj = torch.where(accept, new_obj, cur_obj)
       cur_objs = torch.where(accept[None, :], new_objs, cur_objs)
       cur_overlap = torch.where(accept, new_overlap, cur_overlap)
+      cur_params = [None if p is None else torch.where(accept[:, None], q, p)
+        for p, q in zip(cur_params, new_params)]
 
       # Acceptance of each move type, in the adaptation window and overall
       proposed = torch.bincount(move, minlength = 3).float()
@@ -395,8 +481,12 @@ class RMC(BaseOptimizer):
           f'{float(finite.median()):.4g}' if len(finite) else 'none'),
           flush = True)
 
+    if surrogate.graph_cache is not None:
+      print(f'RMC {surrogate.graph_cache.summary()}', flush = True)
+      surrogate.graph_cache = None
+
     # 2. Candidates
-    order = [j for j in torch.argsort(best_obj).tolist()
+    order =[j for j in torch.argsort(best_obj).tolist()
       if np.isfinite(float(best_obj[j]))]
     # Chain of each structure, by id(): set as each structure is made, so an
     # id reused after a rejected structure is freed is overwritten
