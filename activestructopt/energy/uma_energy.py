@@ -21,6 +21,9 @@ class UMAEnergy(BaseEnergy):
   def calculator(self):
     return self.mlip.calculator
 
+  def calculate_many(self, atoms_list):
+    return self.mlip.calculate_many(atoms_list)
+
   def get(self, data):
     try:
       import torch
