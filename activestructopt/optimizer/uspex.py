@@ -365,9 +365,13 @@ class USPEX(BaseOptimizer):
         for k in range(len(structures))]
       return out if keep_failed else [d for d in out if d is not None]
 
+    # Primitive cells, so different supercells of one structure match (e.g.
+    # anatase in several 24-atom cells), and supercells attempted, so a
+    # structure that reduces to a smaller cell still matches a distorted
+    # copy that does not reduce. The tolerances are unchanged by either
     matcher = StructureMatcher(ltol = match_tols[0], stol = match_tols[1],
-      angle_tol = match_tols[2], primitive_cell = False, scale = False,
-      attempt_supercell = False)
+      angle_tol = match_tols[2], primitive_cell = True, scale = False,
+      attempt_supercell = True)
 
     def same(a, b, energy_tol = 0.01, volume_tol = 0.05):
       """Whether individuals (or structures, with energy None) a and b are
