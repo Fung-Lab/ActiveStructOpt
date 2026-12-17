@@ -297,7 +297,11 @@ class USPEX(BaseOptimizer):
     surrogate = _SurrogateObjective(models, dataset, objective,
       soft_constraints, template, device, batch_size,
       overlap_constraints = overlap_constraints)
-    if energy_scale_mult:
+    # The energy only enters the fitness with a nonzero weight; otherwise it is
+    # never evaluated for the fitness (the auto scale's dataset energies
+    # included), and is used only by the relaxation
+    scale = 0.0
+    if energy_scale_mult and energy_scale != 0:
       if energy_scale == 'auto':
         ratio = auto_energy_scale(models, dataset, objective, energy_model,
           surrogate.nuisances, surrogate.targets, device)
@@ -307,9 +311,13 @@ class USPEX(BaseOptimizer):
         scale = energy_scale_mult * ratio
       else:
         scale = energy_scale_mult * float(energy_scale)
+    if scale != 0:
       surrogate.energy_model = energy_model
       surrogate.energy_scale = scale
       print(f'USPEX energy scale: {scale:.4g}', flush = True)
+    else:
+      print('USPEX: no energy in the fitness (the energy model only relaxes)',
+        flush = True)
 
     def tensors(structures):
       pos = torch.stack([torch.tensor(s.cart_coords, dtype = torch.float32,
