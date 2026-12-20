@@ -103,13 +103,23 @@ def reorder_like(structure: IStructure, reference: IStructure) -> Structure:
 @registry.register_sampler("FromFile")
 class FromFile(BaseSampler):
   def __init__(self, initial_structure: IStructure,
-    constraints: list[BaseConstraint], filename = None,
-    **kwargs) -> None:
+    constraints: list[BaseConstraint], filename = None, shuffle = False,
+    shuffle_seed = None, **kwargs) -> None:
+    """Samples the structures saved in filename, in order, or in a random
+    order if shuffle. Each GPU job of the active learning makes a new sampler,
+    so without shuffle every step samples the same first structures.
+    shuffle_seed: None for a different order each time, or an integer for a
+    reproducible one. The order does not depend on NumPy's global seed, which
+    the datasets reset to the same value in every job."""
     assert filename is not None
     with open(filename) as file:
       data = json.load(file)['structures']
     self.structures = [reorder_like(Structure.from_dict(d), initial_structure
       ) for d in data]
+    if shuffle:
+      order = np.random.default_rng(shuffle_seed).permutation(
+        len(self.structures))
+      self.structures = [self.structures[i] for i in order]
     self.curr_index = 0
     self.max_index = len(self.structures)
 
