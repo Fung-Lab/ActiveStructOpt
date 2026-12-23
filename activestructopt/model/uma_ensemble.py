@@ -546,7 +546,7 @@ class UMAEnsemble(BaseModel):
         aes.append(np.abs(test_res[0][i][j].item() - target[j]))
     zscores = np.sort(zscores)
     normdist = norm()
-    f = lambda x: np.trapz(np.abs(np.cumsum(np.ones(len(zscores))) / len(
+    f = lambda x: np.trapezoid(np.abs(np.cumsum(np.ones(len(zscores))) / len(
       zscores) - normdist.cdf(zscores / x[0])), normdist.cdf(zscores / x[0]))
     self.scalar = minimize(f, [1.0]).x[0]
     return np.mean(aes), normdist.cdf(np.sort(zscores) /

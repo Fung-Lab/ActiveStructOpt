@@ -34,7 +34,7 @@ class RMCList(BaseDataset):
 
       y_promises = [[copy.deepcopy(self.simfuncs[j]
         ) for _ in self.structures] for j in range(len(self.simfuncs))]
-      self.mismatches = [[np.NaN for _ in range(len(self.structures)
+      self.mismatches = [[np.nan for _ in range(len(self.structures)
         )] for _ in range(len(self.simfuncs))]
 
       while self.sims_incomplete():
