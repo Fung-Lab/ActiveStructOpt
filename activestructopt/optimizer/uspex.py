@@ -170,7 +170,7 @@ class USPEX(BaseOptimizer):
     N_adapt = 4, min_angle = 30.0, max_tries = 200, n_candidates = None,
     energy_scale = 'auto', energy_scale_mult = 0.0, uspex_constraints = None,
     match_tols = (0.2, 0.3, 5.0), batch_size = 128, save_obj_values = False,
-    time_limit = None, time_reserve = 1.0,
+    time_limit = None, time_reserve = 1.0, distinct_from_dataset = False,
     **kwargs) -> list[IStructure]:
     """Evolutionary search (USPEX) for structures that minimize the
     surrogate objective after relaxation. Returns up to N structures, best
@@ -225,9 +225,13 @@ class USPEX(BaseOptimizer):
     max_overlap, e.g. LennardJonesRepulsion).
 
     3. Selection: every relaxed structure of every generation, by fitness,
-    keeping up to n_candidates (default 4 N) that match neither a dataset
-    structure nor each other. Those not yet relaxed to final_relax_fmax
-    (eV/Å) are relaxed further, to final_relax_fmax for at most
+    keeping up to n_candidates (default 4 N) that do not match each other,
+    so a suggestion is a real alternative if the simulation of a better one
+    fails. They may match a dataset structure unless distinct_from_dataset:
+    an objective that accounts for the uncertainty (e.g.
+    ExpectedImprovement) is left to favor new structures by itself, but one
+    that does not (e.g. MSE) may suggest the same structure again. Those not
+    yet relaxed to final_relax_fmax (eV/Å) are relaxed further, for at most
     final_relax_steps steps, and scored again: those whose relaxation did
     not converge and, if final_relax_fmax is below relax_fmax (a looser
     relaxation during the search, which is enough to tell the basins
@@ -524,7 +528,8 @@ class USPEX(BaseOptimizer):
       key = lambda d: d['fitness'])
     candidates = []
     for d in ranked:
-      if any(same(d['structure'], s) for s in dataset.structures):
+      if distinct_from_dataset and any(same(d['structure'], s)
+        for s in dataset.structures):
         continue
       if any(same(d, c) for c in candidates):
         continue
@@ -585,6 +590,7 @@ class USPEX(BaseOptimizer):
       flush = True)
     if len(selected) < N:
       print(f'WARNING: only {len(selected)} of {N} requested structures '
-        'pass the constraints and are distinct from each other and the '
-        'dataset; consider more generations or n_candidates', flush = True)
+        'pass the constraints and are distinct from each other'
+        + (' and the dataset' if distinct_from_dataset else '') +
+        '; consider more generations or n_candidates', flush = True)
     return selected, obj_values
