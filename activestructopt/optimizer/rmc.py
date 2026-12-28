@@ -86,7 +86,8 @@ class _SurrogateObjective:
           batch = self.models[0].batch_pos_cell(list(pos[start:stop]),
             list(cell[start:stop]), self.template, **graph_kwargs)
           predictions = [self.models[m].predict(batch, prepared = True,
-            mask = self.dataset.simfuncs[m].mask) for m in range(M)]
+            mask = self.dataset.simfuncs[m].mask, return_members =
+            self.objective.needs_members) for m in range(M)]
           for m, nu in enumerate(self.nuisances):
             if nu is not None:
               prev = None if (params is None or params[m] is None or

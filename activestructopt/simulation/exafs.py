@@ -1167,15 +1167,23 @@ class EXAFSNuisance:
   def apply(self, prediction, target, params):
     """The mean and standard deviation of the predictions, (2, N, nraw),
     mapped to the fit window, (2, N, nout), with the structure-wide
-    parameters fit to the target. The parameters are shared across the
+    parameters fit to the target. Any further rows of prediction are the
+    predictions of the members of the ensemble, and are mapped as the mean
+    is. The parameters are shared across the
     ensemble: ΔE0 is params[:, 0], and the amplitude and background are
     solved on the mean. The background has no uncertainty, so the standard
     deviation is only shifted, k-weighted and scaled by the amplitude."""
     dE0 = params[:, 0]
-    mean, s, _ = self.fitted(prediction[0], target, dE0)
+    mean, s, c = self.fitted(prediction[0], target, dE0)
     std = s.unsqueeze(-1).to(prediction.dtype) * torch.abs(self.resample(
       prediction[1], dE0))
-    return torch.stack((mean, std))
+    mapped = torch.stack((mean, std))
+    if prediction.shape[0] > 2:
+      members = s.unsqueeze(-1) * self.resample(prediction[2:], dE0.expand(
+        prediction.shape[0] - 2, -1)).to(torch.float64) + (
+        c @ self.basis.to(prediction.device).T)
+      mapped = torch.cat((mapped, members.to(mapped.dtype)))
+    return mapped
 
   @torch.no_grad()
   def project_(self, params):

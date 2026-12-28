@@ -10,9 +10,13 @@ import time
 @registry.register_dataset("KFoldsDataset")
 class KFoldsDataset(BaseDataset):
   def __init__(self, simulations: list[BaseSimulation], sampler: BaseSampler, 
-    initial_structure: IStructure, targets, config, N = 100, split = 0.85, 
+    initial_structure: IStructure, targets, config, N = 100, split = 1.0, 
     k = 5, seed = 0, progress_dict = None, max_sim_calls = 5, sim_time_limit = 60 * 180,
     garbage_collect = True, **kwargs) -> None:
+    """split: the fraction of the N initial structures used for training and
+    validation. The rest, none by default, are a test set, which is not needed
+    to calibrate the uncertainty of the ensembles (see
+    model/calibration.py), except by GNNEnsemble."""
     np.random.seed(seed)
     self.config = config
     self.targets = targets
@@ -26,6 +30,9 @@ class KFoldsDataset(BaseDataset):
     # Whether to let simulations delete their files once they are no longer
     # needed (e.g. failed or non-best EXAFS run folders)
     self.garbage_collect = garbage_collect
+    # The predictions made for the structures suggested by the optimizer,
+    # before they were simulated (see record_prediction)
+    self.predictions = []
 
     if progress_dict is None:
       self.structures = [initial_structure.copy(
@@ -105,8 +112,11 @@ class KFoldsDataset(BaseDataset):
           pd_ys[i][j] = np.array(pd_ys[i][j])
       self.ys = pd_ys
       self.kfolds = progress_dict['kfolds']
-      self.test_indices = np.array(progress_dict['test_indices'])
+      self.test_indices = np.array(progress_dict['test_indices'],
+        dtype = int)
       self.mismatches = progress_dict['mismatches']
+      # Not in files written before the predictions were recorded
+      self.predictions = progress_dict.get('predictions', [])
 
   def gc_sim(self, y_promise, is_better):
     if self.garbage_collect:
@@ -161,6 +171,13 @@ class KFoldsDataset(BaseDataset):
     self.kfolds[fold].append(len(self.structures) - 1)
     self.N += 1
 
+  def record_prediction(self, prediction):
+    """Records the prediction (see model.calibration.predict_suggestions)
+    made for the last structure added, before it was simulated, for the
+    calibration of the uncertainty."""
+    self.predictions.append({'index': len(self.structures) - 1,
+      **prediction})
+
   def toJSONDict(self, save_structures = True):
     ys_to_save = self.ys
     for i in range(len(ys_to_save)):
@@ -176,7 +193,8 @@ class KFoldsDataset(BaseDataset):
       'ys': ys_to_save,
       'kfolds': self.kfolds,
       'test_indices': [t.tolist() for t in self.test_indices],
-      'mismatches': self.mismatches
+      'mismatches': self.mismatches,
+      'predictions': self.predictions
     }
 
   def sims_incomplete(self, s = None):

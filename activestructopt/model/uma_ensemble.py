@@ -1,4 +1,4 @@
-from activestructopt.model.base import BaseModel
+from activestructopt.model.calibration import CalibratedEnsemble
 from activestructopt.dataset.kfolds import KFoldsDataset
 from activestructopt.common.registry import registry
 import numpy as np
@@ -130,7 +130,7 @@ class UMABatch:
     self.edge_features = {'vectors': edge_vectors}
 
 @registry.register_model("UMAEnsemble")
-class UMAEnsemble(BaseModel):
+class UMAEnsemble(CalibratedEnsemble):
   """An ensemble of UMA backbones, each fine-tuned on one of the k folds with
   a new per-atom output head of dimension output_dim. Training and prediction
   are done in memory, without the fairchem trainer and its files."""
@@ -306,7 +306,7 @@ class UMAEnsemble(BaseModel):
     self.backbones = [b.to(self.device) for b in self.backbones]
     self.heads = [h.to(self.device) for h in self.heads]
 
-    gnn_mae, _, _ = self.set_scalar_calibration(dataset)
+    gnn_mae = self.initial_calibration(dataset)
 
     return gnn_mae, [], [{} for _ in range(self.k)]
 
@@ -492,10 +492,9 @@ class UMAEnsemble(BaseModel):
     )
     return UMABatch(atomic_data, edge_vectors)
 
-  def predict(self, structure, prepared = False, mask = None, **kwargs):
-    if not prepared:
-      raise NotImplementedError
-
+  def predict_members(self, structure, mask):
+    """The uncalibrated predictions of the members for a prepared batch, (k,
+    nstructures, outdim)."""
     atomic_data = structure.atomic_data
     nstructures = len(atomic_data.natoms)
     mask = torch.tensor(mask, dtype = torch.bool, device = self.device)
@@ -510,47 +509,7 @@ class UMAEnsemble(BaseModel):
       # norm (if normalize was set in train), as in training
       prediction.append(self.normalize_average(
         torch.mean(out[:, mask, :], dim = 1)))
-    prediction = torch.stack(prediction)  # (k, nstructures, outdim)
-
-    mean = torch.mean(prediction, dim = 0)
-    # last term to remove Bessel correction and match numpy behavior
-    # https://github.com/pytorch/pytorch/issues/1082
-    std = self.scalar * torch.std(prediction, dim = 0) * np.sqrt(
-      (self.k - 1) / self.k)
-
-    return torch.stack((mean, std))
-
-  def set_scalar_calibration(self, dataset: KFoldsDataset):
-    try:
-      from scipy.stats import norm
-      from scipy.optimize import minimize
-    except ImportError as e:
-      raise ImportError('Error loading scipy') from e
-    self.scalar = 1.0
-
-    test_data = self.batch_structures(
-      [dataset.structures[i] for i in dataset.test_indices])
-    test_targets = [dataset.ys[self.sim_index][i] for i in dataset.test_indices]
-
-    with torch.inference_mode():
-      test_res = self.predict(test_data, prepared = True,
-        mask = dataset.simfuncs[self.sim_index].mask)
-    aes = []
-    zscores = []
-    for i in range(len(test_targets)):
-      target = np.mean(test_targets[i][np.array(
-        dataset.simfuncs[self.sim_index].mask)], axis = 0)
-      for j in range(len(target)):
-        zscores.append((
-          test_res[0][i][j].item() - target[j]) / test_res[1][i][j].item())
-        aes.append(np.abs(test_res[0][i][j].item() - target[j]))
-    zscores = np.sort(zscores)
-    normdist = norm()
-    f = lambda x: np.trapezoid(np.abs(np.cumsum(np.ones(len(zscores))) / len(
-      zscores) - normdist.cdf(zscores / x[0])), normdist.cdf(zscores / x[0]))
-    self.scalar = minimize(f, [1.0]).x[0]
-    return np.mean(aes), normdist.cdf(np.sort(zscores) /
-      self.scalar), np.cumsum(np.ones(len(zscores))) / len(zscores)
+    return torch.stack(prediction)  # (k, nstructures, outdim)
 
   def load(self, dataset: KFoldsDataset, params, scalar, **kwargs):
     raise NotImplementedError

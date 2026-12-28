@@ -1,4 +1,4 @@
-from activestructopt.model.base import BaseModel
+from activestructopt.model.calibration import CalibratedEnsemble
 from activestructopt.dataset.kfolds import KFoldsDataset
 from activestructopt.common.registry import registry
 import numpy as np
@@ -414,7 +414,7 @@ def hparams(data, num_epochs, out_dim, mask, start_lr = 0.001,
   return hparams
 
 @registry.register_model("MTEnsemble")
-class MTEnsemble(BaseModel):
+class MTEnsemble(CalibratedEnsemble):
   def __init__(self, config, k = 5, **kwargs):
     self.k = k
     self.config = config
@@ -502,7 +502,7 @@ class MTEnsemble(BaseModel):
     gc.collect()
     torch.cuda.empty_cache()
 
-    gnn_mae, _, _ = self.set_scalar_calibration(dataset)
+    gnn_mae = self.initial_calibration(dataset)
 
     return gnn_mae, [], [{} for _ in range(self.k)]
     
@@ -614,67 +614,25 @@ class MTEnsemble(BaseModel):
 
     return atom_graphs
   
-  def predict(self, structure, prepared = False, mask = None, **kwargs):
-    if prepared:
-      def fbackbone(params, buffers, x):
-        return functional_call(self.backbone_base, (params, buffers), (x,)
-          )['node_features']
-      def foutput(params, buffers, node_features, x):
-        return functional_call(self.output_head_base, (params, buffers), 
-          (node_features, x))
+  def predict_members(self, structure, mask):
+    """The uncalibrated predictions of the members for a prepared batch, (k,
+    nstructures, outdim)."""
+    def fbackbone(params, buffers, x):
+      return functional_call(self.backbone_base, (params, buffers), (x,)
+        )['node_features']
+    def foutput(params, buffers, node_features, x):
+      return functional_call(self.output_head_base, (params, buffers), 
+        (node_features, x))
 
-      bb_prediction = vmap(fbackbone, in_dims = (0, 0, None))(
-        self.backbone_params, self.backbone_buffers, structure)
-      out_prediction = vmap(foutput, in_dims = (0, 0, 0, None))(
-        self.output_params, self.output_buffers, bb_prediction, structure)
+    bb_prediction = vmap(fbackbone, in_dims = (0, 0, None))(
+      self.backbone_params, self.backbone_buffers, structure)
+    out_prediction = vmap(foutput, in_dims = (0, 0, 0, None))(
+      self.output_params, self.output_buffers, bb_prediction, structure)
 
-      res = torch.transpose(torch.stack(torch.split(out_prediction, 
-        len(mask), dim = 1)), 0, 1)  # (k, nstructures, natoms, outdim)
-      prediction = torch.mean(res[:, :, torch.tensor(mask, dtype = torch.bool), 
-        :], dim = 2) # node level masking
-
-      mean = torch.mean(prediction, dim = 0)
-      # last term to remove Bessel correction and match numpy behavior
-      # https://github.com/pytorch/pytorch/issues/1082
-      std = self.scalar * torch.std(prediction, dim = 0) * np.sqrt(
-        (self.k - 1) / self.k)
-
-      return torch.stack((mean, std))
-      
-    else:
-      raise NotImplementedError
-
-  def set_scalar_calibration(self, dataset: KFoldsDataset):
-    try:
-      from scipy.stats import norm
-      from scipy.optimize import minimize
-    except ImportError as e:
-      raise ImportError('Error loading scipy') from e
-    self.scalar = 1.0
-    
-    test_data = self.batch_structures(
-      [dataset.structures[i] for i in dataset.test_indices])
-    test_targets = [dataset.ys[self.sim_index][i] for i in dataset.test_indices]
-
-    with torch.inference_mode():
-      test_res = self.predict(test_data, prepared = True, 
-        mask = dataset.simfuncs[self.sim_index].mask)
-    aes = []
-    zscores = []
-    for i in range(len(test_targets)):
-      target = np.mean(test_targets[i][np.array(dataset.simfuncs[self.sim_index].mask)], 
-        axis = 0)
-      for j in range(len(target)):
-        zscores.append((
-          test_res[0][i][j].item() - target[j]) / test_res[1][i][j].item())
-        aes.append(np.abs(test_res[0][i][j].item() - target[j]))
-    zscores = np.sort(zscores)
-    normdist = norm()
-    f = lambda x: np.trapezoid(np.abs(np.cumsum(np.ones(len(zscores))) / len(
-      zscores) - normdist.cdf(zscores / x[0])), normdist.cdf(zscores / x[0]))
-    self.scalar = minimize(f, [1.0]).x[0]
-    return np.mean(aes), normdist.cdf(np.sort(zscores) / 
-      self.scalar), np.cumsum(np.ones(len(zscores))) / len(zscores)
+    res = torch.transpose(torch.stack(torch.split(out_prediction, 
+      len(mask), dim = 1)), 0, 1)  # (k, nstructures, natoms, outdim)
+    return torch.mean(res[:, :, torch.tensor(mask, dtype = torch.bool), 
+      :], dim = 2) # node level masking
 
   def load(self, dataset: KFoldsDataset, params, scalar, **kwargs):
     raise NotImplementedError

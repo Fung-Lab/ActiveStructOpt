@@ -10,6 +10,20 @@ import numpy as np
 import torch
 
 class BaseOptimizer(ABC):
+  # Whether run differentiates the objective
+  uses_gradients = False
+
+  @classmethod
+  def check_objective(cls, objective):
+    """Raises a ValueError if this optimizer needs gradients that the
+    objective (a class or an instance) does not support."""
+    if cls.uses_gradients and not getattr(objective, 'supports_gradients',
+      True):
+      name = getattr(objective, '__name__', type(objective).__name__)
+      raise ValueError(f'The {name} objective does not support gradients, '
+        f'which the {cls.__name__} optimizer needs; use an optimizer that '
+        'does not (e.g. USPEX or RMC) or another objective')
+
   @abstractmethod
   def __init__(self) -> None:
     pass

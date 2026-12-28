@@ -13,6 +13,8 @@ import numpy as np
 
 @registry.register_optimizer("Torch")
 class Torch(BaseOptimizer):
+  uses_gradients = True
+
   def __init__(self) -> None:
     pass
 
@@ -28,6 +30,7 @@ class Torch(BaseOptimizer):
     """Returns the best structure found by each start, sorted by objective,
     keeping only the first N that are at least min_distance (Å, see
     optimizer.base.rms_distance) from each other and the dataset."""
+    self.check_objective(objective)
 
     starting_structures = [sampler.sample(
       ) for j in range(starts)] if random_starts else [dataset.structures[j].copy(

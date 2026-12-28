@@ -38,7 +38,8 @@ def auto_energy_scale(models, dataset, objective, energy_model, nuisances,
           device = device) for s in structures[start:stop]]
         batch_data = models[0].batch_pos_cell(pos, cell, structures[0])
         predictions = [models[m].predict(batch_data, prepared = True,
-          mask = dataset.simfuncs[m].mask) for m in range(len(models))]
+          mask = dataset.simfuncs[m].mask, return_members =
+          objective.needs_members) for m in range(len(models))]
         for m, nu in enumerate(nuisances):
           if nu is not None:
             predictions[m] = nu.apply(predictions[m], targets[m],
@@ -64,6 +65,8 @@ def auto_energy_scale(models, dataset, objective, energy_model, nuisances,
 
 @registry.register_optimizer("TorchMT")
 class TorchMT(BaseOptimizer):
+  uses_gradients = True
+
   def __init__(self) -> None:
     pass
 
@@ -102,6 +105,7 @@ class TorchMT(BaseOptimizer):
     nuisance_lr (or the simulation's default). The model's predictions are
     of the raw spectra, which the nuisance fit maps onto the target before
     the objective."""
+    self.check_objective(objective)
     # Hard only constraints (e.g. MLIPBurnIn) are not differentiable, so they
     # filter the suggested structures instead of entering the objective
     hard_constraints = [c for c in constraints if c.hard_only]

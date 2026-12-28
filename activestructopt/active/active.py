@@ -1,5 +1,7 @@
 from activestructopt.common.registry import registry, setup_imports
 from activestructopt.simulation.base import ASOSimulationException
+from activestructopt.model.calibration import (CalibratedEnsemble,
+  fresh_samples, predict_suggestions)
 from pymatgen.core.structure import Structure
 from collections import OrderedDict
 from traceback import format_exc
@@ -20,6 +22,12 @@ def load_structures(file):
   if 'structures' in data:
     return [Structure.from_dict(s) for s in data['structures']]
   return [Structure.from_dict(data['structure'])]
+
+def load_predictions(file):
+  """The predictions for the suggested structures saved by
+  ActiveLearning.opt_step (None in files written before they were saved)."""
+  with open(file, 'rb') as f:
+    return json.load(f).get('predictions')
 
 class ActiveLearning():
   def __init__(self, simfuncs, targets, initial_structure, index = -1, 
@@ -47,6 +55,8 @@ class ActiveLearning():
     self.model_metrics = [[] for _ in range(len(simfuncs))]
     self.opt_obj_values = []
     self.new_structure_predictions = []
+    # The predictions for the structures returned by the last opt_step
+    self.suggestion_predictions = None
     self.target_structure = target_structure
     self.save_structures = save_structures
     if not (target_structure is None):
@@ -58,6 +68,7 @@ class ActiveLearning():
           progress_dict = json.load(f)
           self.configs = progress_dict['configs'] if not override_config else [
             simfunc.setup_config(config) for simfunc in simfuncs]
+          self.check_objectives()
 
           # The resumed dataset does not sample, and in sbatch mode the
           # optimizer (the other user of the sampler) runs in the GPU job
@@ -100,6 +111,7 @@ class ActiveLearning():
       self.iteration = 0
       self.configs = [simfunc.setup_config(copy.deepcopy(config)
         ) for simfunc in simfuncs]
+      self.check_objectives()
 
       self.sampler_constraints = []
       for constraint_config in self.configs[0]['aso_params']['sampler_constraints']:
@@ -156,6 +168,16 @@ class ActiveLearning():
         self.last_prog_file = os.path.join(save_progress_dir, 
           str(self.index) + "_0.pkl")
   
+  def check_objectives(self):
+    """Raises an error if the optimizer needs gradients that one of the
+    objectives does not support, before anything is simulated or trained."""
+    optimizer_config = self.configs[0]['aso_params']['optimizer']
+    optimizer_cls = registry.get_optimizer_class(optimizer_config['name'])
+    for profile in optimizer_config.get('acq_profiles', []):
+      objective_cls = registry.get_objective_class(profile['name'])
+      if optimizer_cls is not None and objective_cls is not None:
+        optimizer_cls.check_objective(objective_cls)
+
   def optimize(self, print_mismatches = True, save_progress_dir = None, 
     predict_target = False, new_structure_predict = False, 
     sbatch_template = None, max_sim_calls = 5, model_params_file = None):
@@ -180,16 +202,19 @@ class ActiveLearning():
                 'True, so optimize needs an sbatch_template')
             new_structures = self.opt_step(predict_target = predict_target,
               save_file = None, n_structures = max_sim_calls)
+            predictions = self.suggestion_predictions
           else:
             new_structures = self.opt_step_sbatch(sbatch_template, i,
               n_structures = max_sim_calls)
+            predictions = load_predictions(self.model_params_file)
           #print(new_structure)
           #for ensemble_i in range(len(metrics)):
           #  print(metrics[ensemble_i]['val_error'])
         else:
           new_structures = load_structures(self.model_params_file)
+          predictions = load_predictions(self.model_params_file)
 
-        self.update_first_successful(new_structures)
+        self.update_first_successful(new_structures, predictions)
 
         #if new_structure_predict:
           #with torch.inference_mode():
@@ -226,12 +251,17 @@ class ActiveLearning():
       print(self.traceback)
       print(self.error)
 
-  def update_first_successful(self, new_structures):
+  def update_first_successful(self, new_structures, predictions = None):
     """Simulates the structures in order, adding the first one whose
-    simulation succeeds to the dataset."""
+    simulation succeeds to the dataset, with its prediction (if given, one
+    for each structure), which calibrates the uncertainty of the next
+    steps."""
     for j, new_structure in enumerate(new_structures):
       try:
         self.dataset.update(new_structure)
+        if predictions is not None and hasattr(self.dataset,
+          'record_prediction'):
+          self.dataset.record_prediction(predictions[j])
         return
       except ASOSimulationException:
         print(f'Simulation of suggested structure {j + 1} of '
@@ -241,7 +271,7 @@ class ActiveLearning():
   def read_opt_step_sbatch(self, file):
     new_structures = load_structures(file)
     self.model_params_file = file
-    self.update_first_successful(new_structures)
+    self.update_first_successful(new_structures, load_predictions(file))
 
   def opt_step_sbatch(self, sbatch_template, stepi, n_structures = 1):
     # The GPU job always retrains because it starts without trained models
@@ -283,7 +313,14 @@ class ActiveLearning():
   def opt_step(self, predict_target = False, save_file = None, retrain = True,
     n_structures = 1):
     """Returns a list of up to n_structures suggested structures, best
-    first."""
+    first. The predictions for them are kept in suggestion_predictions, and
+    saved in save_file.
+
+    After training, the uncertainty of the ensembles is calibrated (see
+    CalibratedEnsemble.calibrate), with the optional settings
+    aso_params['calibration']: n_samples (default 32), the number of new
+    samples the prior is computed on, and n_prior (default 5), the number of
+    previous suggestions the prior counts as."""
     stepi = len(self.dataset.structures)
 
     if retrain:
@@ -298,6 +335,17 @@ class ActiveLearning():
         self.model_params[i] = model_params
         self.model_errs[i].append(model_err)
         self.model_metrics[i].append(metrics)
+
+      ensembles = [model for model in self.models if isinstance(model,
+        CalibratedEnsemble)]
+      if ensembles:
+        calibration = self.configs[0]['aso_params'].get('calibration', {})
+        # The prior comes from the test set, if there is one
+        samples = [] if len(self.dataset.test_indices) > 0 else fresh_samples(
+          self.sampler, self.dataset, calibration.get('n_samples', 32))
+        for model in ensembles:
+          model.calibrate(self.dataset, samples,
+            n_prior = calibration.get('n_prior', 5))
 
       #if not (self.target_structure is None) and predict_target:
       #  with torch.inference_mode():
@@ -317,6 +365,7 @@ class ActiveLearning():
 
     objective_cls = registry.get_objective_class(acq_profile['name'])
     objective = objective_cls(**(acq_profile['args']), )
+    objective.setup(self.dataset)
 
     optimizer_cls = registry.get_optimizer_class(
       self.configs[0]['aso_params']['optimizer']['name'])
@@ -326,6 +375,8 @@ class ActiveLearning():
       N = n_structures, energy_model = self.energy_model,
       **(self.configs[0]['aso_params']['optimizer']['args']), **(opt_profile))
     self.opt_obj_values.append(obj_values)
+    self.suggestion_predictions = predict_suggestions(self.models,
+      self.dataset, new_structures)
 
     if not (save_file is None):
       split_save_file = save_file.split('.')
@@ -344,6 +395,7 @@ class ActiveLearning():
         model_params.append(model_dict)
       res = {'index': self.index,
             'structures': [s.as_dict() for s in new_structures],
+            'predictions': self.suggestion_predictions,
             'model_params': model_params,
             'obj_values': [[] if x is None else x.tolist(
               ) for x in self.opt_obj_values],

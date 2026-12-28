@@ -72,6 +72,8 @@ class ASOCalc(Calculator):
 
 @registry.register_optimizer("ASE")
 class ASE(BaseOptimizer):
+  uses_gradients = True
+
   def __init__(self) -> None:
     pass
 
@@ -81,6 +83,7 @@ class ASE(BaseOptimizer):
     optimizer_args = {}, optimize_atoms = True, 
     optimize_lattice = False, N = 1,
     **kwargs) -> list[IStructure]:
+    self.check_objective(objective)
     if N != 1:
       raise NotImplementedError('ASE optimizer only suggests N = 1 structure')
 

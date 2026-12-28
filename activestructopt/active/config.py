@@ -9,7 +9,7 @@ mt_config = {
    'k': 5, 
    'perturbrmin': 0.0, 
    'perturbrmax': 1.0, 
-   'split': 1/3, 
+   'split': 1.0, 
    'seed': 0}},
   'model': {'name': 'MTEnsemble', 'args': {'k': 5}, 
     'switch_profiles': [], 

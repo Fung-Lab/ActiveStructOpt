@@ -14,6 +14,8 @@ import numpy as np
 
 @registry.register_optimizer("TorchBH")
 class TorchBH(BaseOptimizer):
+  uses_gradients = True
+
   def __init__(self) -> None:
     pass
 
@@ -29,6 +31,7 @@ class TorchBH(BaseOptimizer):
       'perturblmax': 0, 'perturbθmax': 0, 'lattice_prob': 0},
     alternate = False, N = 1,
     **kwargs) -> list[IStructure]:
+    self.check_objective(objective)
     if N != 1:
       raise NotImplementedError('TorchBH optimizer only suggests N = 1 structure')
 
