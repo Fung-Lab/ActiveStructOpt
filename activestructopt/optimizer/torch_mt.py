@@ -65,6 +65,7 @@ def auto_energy_scale(models, dataset, objective, energy_model, nuisances,
 
 @registry.register_optimizer("TorchMT")
 class TorchMT(BaseOptimizer):
+  supports_avoid = True
   uses_gradients = True
 
   def __init__(self) -> None:
@@ -79,11 +80,12 @@ class TorchMT(BaseOptimizer):
     pos_lr = 0.001, cell_lr = 0.001, random_starts = False,
     save_only_constrained_structures = False, min_distance = 0.25,
     energy_model: BaseEnergy = None, energy_scale = 0.0,
-    energy_scale_mult = 1.0, nuisance_lr = None,
+    energy_scale_mult = 1.0, nuisance_lr = None, avoid = (),
     **kwargs) -> list[IStructure]:
     """Returns the best structure found by each start, sorted by objective,
     keeping only the first N that are at least min_distance (Å, see
-    optimizer.base.rms_distance) from each other and the dataset.
+    optimizer.base.rms_distance) from each other, the dataset and the
+    structures of avoid.
 
     If energy_model is given and energy_scale is nonzero, energy_scale times
     the energy (eV) of each structure is added to its objective. With
@@ -284,6 +286,7 @@ class TorchMT(BaseOptimizer):
 
     del targets, data_pos, data_cell, nuisance_params
 
-    return best.select(starting_structures[0], dataset.structures, N,
+    return best.select(starting_structures[0],
+      list(dataset.structures) + list(avoid), N,
       min_distance = min_distance, hard_constraints = hard_constraints
       ), obj_values

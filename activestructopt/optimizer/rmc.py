@@ -217,6 +217,7 @@ class _SurrogateObjective:
 
 @registry.register_optimizer("RMC")
 class RMC(BaseOptimizer):
+  supports_avoid = True
   def __init__(self) -> None:
     pass
 
@@ -234,7 +235,7 @@ class RMC(BaseOptimizer):
     batch_size = 128, save_obj_values = False, hard_min_distance = True,
     hybrid = False, energy_scale = 'auto', energy_scale_mult = 1.0,
     nuisance_window = 5.0, nuisance_regrid = 50, graph_skin = 2.0,
-    **kwargs) -> list[IStructure]:
+    avoid = (), **kwargs) -> list[IStructure]:
     """Reverse Monte Carlo on the surrogate objective, followed by an
     energy relaxation of the best structures found. Returns up to N
     structures, best first, and the saved objective values (or None).
@@ -332,8 +333,8 @@ class RMC(BaseOptimizer):
 
     2. Candidates: the best structure of each chain, best first, keeping
     up to n_candidates (default min(starts, 4 N)) that are at least
-    min_distance (Å, see optimizer.base.rms_distance) from each other and
-    the dataset.
+    min_distance (Å, see optimizer.base.rms_distance) from each other, the
+    dataset and the structures of avoid.
 
     3. Relaxation: if relax and energy_model is given, each candidate is
     relaxed with the energy model (see BaseEnergy.relax) to a force below
@@ -343,8 +344,8 @@ class RMC(BaseOptimizer):
     those that are hard_only are left to step 4).
 
     4. Selection: the (relaxed) candidates, by objective, keeping the
-    first N that are at least min_distance from each other and the dataset
-    and that no constraint (including hard_only ones, e.g. MLIPBurnIn)
+    first N that are at least min_distance from each other, the dataset and
+    the structures of avoid, and that no constraint (including hard_only ones, e.g. MLIPBurnIn)
     rejects. The cheaper constraints are checked first.
 
     The saved objective values are those of the current state of each
@@ -566,7 +567,9 @@ class RMC(BaseOptimizer):
         s = to_structure(template, best_pos[j], best_cell[j])
         starts_of[id(s)] = j
         yield s
-    candidates = select_distinct(chain_structures(), dataset.structures,
+    # avoid: also kept at min_distance from, as the dataset
+    references = list(dataset.structures) + list(avoid)
+    candidates = select_distinct(chain_structures(), references,
       n_candidates, min_distance)
     print(f'RMC: {len(candidates)} candidates', flush = True)
     for s in candidates:
@@ -639,7 +642,7 @@ class RMC(BaseOptimizer):
             + (f': {reason}' if reason else ''), flush = True)
           return False
       return True
-    selected = select_distinct(candidates, dataset.structures, N,
+    selected = select_distinct(candidates, references, N,
       min_distance, accept)
     print(f'Constraints: {n_rejected[0]} of {n_checked[0]} checked '
       'candidates rejected', flush = True)

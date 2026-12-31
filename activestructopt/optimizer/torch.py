@@ -13,6 +13,7 @@ import numpy as np
 
 @registry.register_optimizer("Torch")
 class Torch(BaseOptimizer):
+  supports_avoid = True
   uses_gradients = True
 
   def __init__(self) -> None:
@@ -26,10 +27,11 @@ class Torch(BaseOptimizer):
     optimize_lattice = False, save_obj_values = False,
     pos_lr = 0.001, cell_lr = 0.001, random_starts = False,
     save_only_constrained_structures = False, min_distance = 0.25,
-    **kwargs) -> list[IStructure]:
+    avoid = (), **kwargs) -> list[IStructure]:
     """Returns the best structure found by each start, sorted by objective,
     keeping only the first N that are at least min_distance (Å, see
-    optimizer.base.rms_distance) from each other and the dataset."""
+    optimizer.base.rms_distance) from each other, the dataset and the
+    structures of avoid."""
     self.check_objective(objective)
 
     starting_structures = [sampler.sample(
@@ -125,5 +127,6 @@ class Torch(BaseOptimizer):
 
     del target, data
 
-    return best.select(starting_structures[0], dataset.structures, N,
+    return best.select(starting_structures[0],
+      list(dataset.structures) + list(avoid), N,
       min_distance = min_distance), obj_values

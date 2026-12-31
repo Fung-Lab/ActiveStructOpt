@@ -173,10 +173,39 @@ def sane_cell(mat, min_angle = 30.0):
   return bool(np.all(angles >= min_angle) and np.all(
     angles <= 180 - min_angle))
 
+def make_matcher(match_tols):
+  """The StructureMatcher that tells the structures of a search apart.
+  Primitive cells, so different supercells of one structure match (e.g.
+  anatase in several 24-atom cells), and supercells attempted, so a structure
+  that reduces to a smaller cell still matches a distorted copy that does not
+  reduce. The tolerances, (ltol, stol, angle_tol), are unchanged by either."""
+  from pymatgen.analysis.structure_matcher import StructureMatcher
+  return StructureMatcher(ltol = match_tols[0], stol = match_tols[1],
+    angle_tol = match_tols[2], primitive_cell = True, scale = False,
+    attempt_supercell = True)
+
+def structures_match(matcher, sa, sb, volume_tol = 0.05):
+  """Whether two structures are close in volume and matched by matcher."""
+  if abs(sa.volume - sb.volume) > volume_tol * max(sa.volume, sb.volume):
+    return False
+  try:
+    return bool(matcher.fit(sa, sb))
+  except Exception:
+    return False
+
 @registry.register_optimizer("USPEX")
 class USPEX(BaseOptimizer):
+  supports_avoid = True
+
   def __init__(self) -> None:
     pass
+
+  @classmethod
+  def redundant(cls, structure, others, match_tols = (0.2, 0.3, 5.0),
+    **kwargs):
+    """Whether structure matches one of others, as the duplicates of run."""
+    matcher = make_matcher(match_tols)
+    return any(structures_match(matcher, structure, s) for s in others)
 
   def run(self, models: list[BaseModel], dataset: BaseDataset,
     objective: BaseObjective, sampler: BaseSampler,
@@ -192,7 +221,8 @@ class USPEX(BaseOptimizer):
     energy_scale = 'auto', energy_scale_mult = 0.0, uspex_constraints = None,
     match_tols = (0.2, 0.3, 5.0), batch_size = 128, save_obj_values = False,
     time_limit = None, time_reserve = 1.0, distinct_from_dataset = False,
-    save_log = False, save_structure_log = False, **kwargs) -> list[IStructure]:
+    save_log = False, save_structure_log = False, avoid = (),
+    **kwargs) -> list[IStructure]:
     """Evolutionary search (USPEX) for structures that minimize the
     surrogate objective after relaxation. Returns up to N structures, best
     first, and the saved objective values (or None).
@@ -261,6 +291,11 @@ class USPEX(BaseOptimizer):
     MLIPBurnIn) rejects are returned, the cheaper constraints checked
     first.
 
+    avoid: structures (e.g. already suggested for another objective) that the
+    suggestions must not match. They are left out of the candidates, and
+    checked for again after the further relaxation. The search itself can
+    still visit them.
+
     Time limit: if time_limit (seconds of wall time for the whole run) is
     given, a new generation is only started if it is expected to end, with
     time_reserve generations' worth of time left over for the selection,
@@ -302,12 +337,15 @@ class USPEX(BaseOptimizer):
       ranked before the last candidate was found), dataset_match (the index
       of the first dataset structure it matches, or None), status:
       'selected', 'rejected by <constraint>', 'duplicate' (of the selected
-      one with the id duplicate_of), 'invalid' (infinite fitness) or 'not
-      checked' (N were already selected); and checks, a list of a dict for
+      one with the id duplicate_of), 'avoided' (matches a structure of
+      avoid), 'invalid' (infinite fitness) or 'not checked' (N were already
+      selected); and checks, a list of a dict for
       each constraint checked: its name, whether it rejected, seconds, and
       its diagnostics (its attributes last_*, e.g. those of MLIPBurnIn).
     - dataset_excluded: with distinct_from_dataset, the [id, index of the
       dataset structure it matches] of those left out of the candidates.
+    - avoided: the [id, position in avoid of the structure it matches] of
+      those left out of the candidates.
     - selected: the ids of the returned structures, in order.
     - seconds: the wall time of each phase, and in total: setup, relax,
       score, duplicates and children for the search, and final_duplicates
@@ -344,7 +382,7 @@ class USPEX(BaseOptimizer):
     init_pool are in neither log."""
     settings = {key: to_json_value(value) for key, value in locals().items()
       if key not in ('self', 'models', 'dataset', 'objective', 'sampler',
-      'constraints', 'energy_model', 'kwargs')}
+      'constraints', 'energy_model', 'avoid', 'kwargs')}
     self.log = None
     self.structure_log = None
     logging = save_log or save_structure_log
@@ -366,7 +404,6 @@ class USPEX(BaseOptimizer):
     if energy_model is None:
       raise ValueError('USPEX relaxes every structure, so it needs an '
         'energy_model')
-    from pymatgen.analysis.structure_matcher import StructureMatcher
     device = models[0].device
     M = len(models)
     if relax_cell is None:
@@ -564,15 +601,9 @@ class USPEX(BaseOptimizer):
               d['spectra'][m][key] for d in individuals])
       return {prefix + key: v for key, v in arrays.items() if v is not None}
 
-    # Primitive cells, so different supercells of one structure match (e.g.
-    # anatase in several 24-atom cells), and supercells attempted, so a
-    # structure that reduces to a smaller cell still matches a distorted
-    # copy that does not reduce. The tolerances are unchanged by either
-    matcher = StructureMatcher(ltol = match_tols[0], stol = match_tols[1],
-      angle_tol = match_tols[2], primitive_cell = True, scale = False,
-      attempt_supercell = True)
+    matcher = make_matcher(match_tols)
 
-    def same(a, b, energy_tol = 0.01, volume_tol = 0.05):
+    def same(a, b, energy_tol = 0.01):
       """Whether individuals (or structures, with energy None) a and b are
       the same structure: close in energy per atom and volume, and matched
       by the StructureMatcher."""
@@ -582,12 +613,7 @@ class USPEX(BaseOptimizer):
         a['energy']) and np.isfinite(b['energy']) and abs(
         a['energy'] - b['energy']) > energy_tol:
         return False
-      if abs(sa.volume - sb.volume) > volume_tol * max(sa.volume, sb.volume):
-        return False
-      try:
-        return bool(matcher.fit(sa, sb))
-      except Exception:
-        return False
+      return structures_match(matcher, sa, sb)
 
     def mark_duplicates(individuals):
       """Sorts the individuals by fitness and flags each that matches a
@@ -607,6 +633,12 @@ class USPEX(BaseOptimizer):
       """The index of the first dataset structure that individual d matches,
       or None."""
       return next((j for j, s in enumerate(dataset.structures)
+        if same(d['structure'], s)), None)
+
+    def avoid_match(d):
+      """The position of the first structure of avoid that individual d
+      matches, or None."""
+      return next((j for j, s in enumerate(avoid)
         if same(d['structure'], s)), None)
 
     rejectors = [c for c in overlap_constraints]
@@ -758,6 +790,7 @@ class USPEX(BaseOptimizer):
       key = lambda d: d['fitness'])
     candidates = []
     dataset_excluded = []
+    avoided = []
     phase_prefix = 'final_'
     with clock('duplicates'):
       for d in ranked:
@@ -766,6 +799,10 @@ class USPEX(BaseOptimizer):
           if match is not None:
             dataset_excluded.append([d.get('id'), match])
             continue
+        match = avoid_match(d)
+        if match is not None:
+          avoided.append([d.get('id'), match])
+          continue
         match = next((c for c in candidates if same(d, c)), None)
         if match is not None:
           match['matched_by'].append(d.get('id'))
@@ -775,7 +812,8 @@ class USPEX(BaseOptimizer):
         if len(candidates) == n_candidates:
           break
     print(f'USPEX: {len(candidates)} distinct candidates from {len(archive)} '
-      'relaxed structures', flush = True)
+      'relaxed structures' + (f'; {len(avoided)} matched a structure already '
+      'suggested' if len(avoid) > 0 else ''), flush = True)
     # Always done, even past the time limit, so the suggestions are relaxed
     # to final_relax_fmax
     unconverged = [k for k, d in enumerate(candidates) if not d['converged']
@@ -813,6 +851,9 @@ class USPEX(BaseOptimizer):
       d['checks'] = []
       if not np.isfinite(d['fitness']):
         d['status'] = 'invalid'
+        continue
+      if avoid_match(d) is not None:
+        d['status'] = 'avoided'
         continue
       match = next((k for k, s in enumerate(selected) if same(
         d['structure'], s)), None)
@@ -870,6 +911,7 @@ class USPEX(BaseOptimizer):
             ) == 'duplicate' else None, 'checks': d.get('checks', [])}
           for d in candidates],
         'dataset_excluded': dataset_excluded,
+        'avoided': avoided,
         'selected': selected_ids,
         'seconds': {key: to_json_number(t) for key, t in seconds.items()},
         'stop_reason': stop_reason,

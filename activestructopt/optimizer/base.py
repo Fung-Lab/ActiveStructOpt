@@ -20,6 +20,16 @@ class BaseOptimizer(ABC):
   # ActiveLearning saves in a file of its own (e.g. USPEX with
   # save_structure_log)
   structure_log = None
+  # Whether run takes avoid, structures its suggestions must not be redundant
+  # with (besides the dataset). Needed to optimize several objectives
+  supports_avoid = False
+
+  @classmethod
+  def redundant(cls, structure, others, min_distance = 0.25, **kwargs):
+    """Whether structure is too close to one of others to simulate both, by
+    the criterion run uses to tell its suggestions apart: here an RMS distance
+    (see rms_distance) below min_distance (Å). Takes the arguments of run."""
+    return any(rms_distance(structure, s) < min_distance for s in others)
 
   @classmethod
   def check_objective(cls, objective):
@@ -41,7 +51,8 @@ class BaseOptimizer(ABC):
     objective: BaseObjective, sampler: BaseSampler,
     constraints: list[BaseConstraint], N = 1, **kwargs):
     """Returns a list of up to N suggested structures, best first, and the
-    saved objective values (or None)."""
+    saved objective values (or None). If supports_avoid, none of them are
+    redundant with the structures of the argument avoid."""
     pass
 
 def alloc_retries(device):
