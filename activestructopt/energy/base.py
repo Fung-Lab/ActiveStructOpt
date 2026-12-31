@@ -1,6 +1,11 @@
 from abc import ABC, abstractmethod
 
 class BaseEnergy(ABC):
+  # For the last call of relax_many (or relax, a list of one), a dict for each
+  # structure of the FIRE steps taken and the largest force at the end (eV/Å,
+  # including the cell degrees of freedom if relaxed), None if it failed
+  last_relaxations = None
+
   @abstractmethod
   def __init__(self, **kwargs):
     pass
@@ -38,7 +43,12 @@ class BaseEnergy(ABC):
       except ImportError:
         from ase.constraints import ExpCellFilter as CellFilter
       to_relax = CellFilter(atoms)
-    converged = FIRE(to_relax, logfile = None).run(fmax = fmax, steps = steps)
+    self.last_relaxations = [None]
+    opt = FIRE(to_relax, logfile = None)
+    converged = opt.run(fmax = fmax, steps = steps)
+    # The forces of the last step, which the calculator still has
+    self.last_relaxations = [{'steps': int(opt.nsteps), 'max_force': float(
+      (to_relax.get_forces() ** 2).sum(axis = 1).max() ** 0.5)}]
     return (atoms.get_positions(), atoms.cell.array.copy(),
       float(atoms.get_potential_energy()), bool(converged))
 
@@ -70,18 +80,22 @@ class BaseEnergy(ABC):
 
     adaptor = AseAtomsAdaptor()
     atoms = [adaptor.get_atoms(s) for s in structures]
+    info = [None] * len(atoms)
+    self.last_relaxations = info
     if len(atoms) == 0:
       return []
     probe = self.calculate_many(atoms[:1])
     if probe is None:
       out = []
-      for s in structures:
+      for i, s in enumerate(structures):
         try:
           out.append(self.relax(s, fmax = fmax, steps = steps,
             relax_cell = relax_cell))
+          info[i] = self.last_relaxations[0]
         except Exception as e:
           print(f'Relaxation failed: {e}', flush = True)
           out.append(None)
+      self.last_relaxations = info
       return out
 
     if relax_cell:
@@ -107,14 +121,17 @@ class BaseEnergy(ABC):
         for i, s in enumerate(structures):
           if i in active:
             try:
+              info[i] = None
               out.append(self.relax(s, fmax = fmax, steps = steps,
                 relax_cell = relax_cell))
+              info[i] = self.last_relaxations[0]
             except Exception as e2:
               print(f'Relaxation failed: {e2}', flush = True)
               out.append(None)
           else:
             out.append(None if failed[i] else (atoms[i].get_positions(),
               atoms[i].cell.array.copy(), energies[i], converged[i]))
+        self.last_relaxations = info
         return out
       still = []
       for i, r in zip(active, results):
@@ -127,8 +144,11 @@ class BaseEnergy(ABC):
         f = to_relax[i].get_forces()
         if not np.all(np.isfinite(f)):
           failed[i] = True
+          info[i] = None
           continue
-        if np.sqrt(np.max(np.sum(f ** 2, axis = 1))) < fmax:
+        max_force = np.sqrt(np.max(np.sum(f ** 2, axis = 1)))
+        info[i] = {'steps': step, 'max_force': float(max_force)}
+        if max_force < fmax:
           converged[i] = True
           continue
         if step < steps:
@@ -137,6 +157,7 @@ class BaseEnergy(ABC):
           except Exception as e:
             print(f'Relaxation failed: {e}', flush = True)
             failed[i] = True
+            info[i] = None
             continue
           still.append(i)
       active = still

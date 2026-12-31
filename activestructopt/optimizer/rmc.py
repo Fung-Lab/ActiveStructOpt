@@ -38,10 +38,31 @@ class _SurrogateObjective:
   graph_cache, if given, is a neighbor list cache of the model (see
   MTEnsemble.graph_cache), used for the structures given ids (e.g. the RMC
   chain of each), so their graphs are only rebuilt when they have moved
-  far enough from the last build."""
+  far enough from the last build.
+
+  If save_details, details holds, after each call, for each structure:
+  - of each model, (M, S): the objective, without the terms below, and, after
+    the nuisance fit and whatever the objective, the mean squared error of the
+    mean prediction (mse) and the root mean square over the points of the
+    predicted standard deviation (std, NaN without one)
+  - (S,): the soft constraint violation (penalty), the scaled energy
+    (energy_term, 0 without an energy_model) and the largest rmin / r
+    (overlap).
+
+  If save_spectra, spectra holds, after each call, a dict for each model of
+  CPU tensors with a row for each structure: members_raw, the predictions of
+  the members of the ensemble, (S, k, outdim), without the calibration of
+  their spread and before the nuisance fit (the mean alone, with k = 1, for a
+  model without members); and, if the nuisance has fitted_params, the
+  parameters it returns."""
   def __init__(self, models, dataset, objective, constraints, template,
     device, batch_size, overlap_constraints = (), energy_model = None,
-    energy_scale = 0.0, nuisance_window = None, graph_cache = None):
+    energy_scale = 0.0, nuisance_window = None, graph_cache = None,
+    save_details = False, save_spectra = False):
+    self.save_spectra = save_spectra
+    self.spectra = None
+    self.save_details = save_details
+    self.details = None
     self.models = models
     self.dataset = dataset
     self.objective = objective
@@ -74,6 +95,12 @@ class _SurrogateObjective:
     overlaps = torch.empty(S, device = self.device)
     fitted = [None if nu is None else torch.empty((S, nu.n_params),
       dtype = torch.float64, device = self.device) for nu in self.nuisances]
+    details = {**{key: torch.full((M, S), float('nan'),
+      device = self.device) for key in ('objective', 'mse', 'std')},
+      **{key: torch.full((S,), float('nan'), device = self.device)
+      for key in ('penalty', 'energy_term', 'overlap')}} if (
+      self.save_details) else None
+    spectra = [[] for _ in range(M)]
     start = 0
     while start < S:
       stop = min(start + self.batch_size, S)
@@ -87,7 +114,12 @@ class _SurrogateObjective:
             list(cell[start:stop]), self.template, **graph_kwargs)
           predictions = [self.models[m].predict(batch, prepared = True,
             mask = self.dataset.simfuncs[m].mask, return_members =
-            self.objective.needs_members) for m in range(M)]
+            self.objective.needs_members or self.save_spectra)
+            for m in range(M)]
+          chunk_spectra = [self._raw_members(m, predictions[m])
+            for m in range(M)] if self.save_spectra else []
+          if not self.objective.needs_members:
+            predictions = [p[:2] for p in predictions]
           for m, nu in enumerate(self.nuisances):
             if nu is not None:
               prev = None if (params is None or params[m] is None or
@@ -97,13 +129,25 @@ class _SurrogateObjective:
                 prev is None) else nu.local_params(predictions[m],
                 self.targets[m], prev, self.nuisance_window)
               fitted[m][start:stop] = p
+              if self.save_spectra and hasattr(nu, 'fitted_params'):
+                chunk_spectra[m].update({key: v.to(torch.float32).cpu()
+                  for key, v in nu.fitted_params(predictions[m],
+                  self.targets[m], p).items()})
               predictions[m] = nu.apply(predictions[m], self.targets[m], p)
+          if details is not None:
+            for m, p in enumerate(predictions):
+              details['mse'][m, start:stop] = torch.mean((p[0]
+                - self.targets[m]) ** 2, dim = -1).to(objs.dtype)
+              if p.shape[0] > 1:
+                details['std'][m, start:stop] = torch.sqrt(torch.mean(
+                  p[1] ** 2, dim = -1)).to(objs.dtype)
           chunk_objs, _ = self.objective.get(predictions, self.targets,
             device = self.device, N = stop - start, M = M)
           chunk_violations = torch.zeros(stop - start, device = self.device)
           for constraint in self.constraints:
             chunk_violations += constraint.soft_constraint(batch,
               data_style = 'mt')
+          chunk_penalties = chunk_violations.clone()
           if self.energy_model is not None:
             chunk_violations += self.energy_scale * self.energy_model.get(
               batch).reshape(-1).to(chunk_violations.dtype)
@@ -115,6 +159,14 @@ class _SurrogateObjective:
         objs[:, start:stop] = chunk_objs
         violations[start:stop] = chunk_violations
         overlaps[start:stop] = chunk_overlaps
+        if details is not None:
+          details['objective'][:, start:stop] = chunk_objs
+          details['penalty'][start:stop] = chunk_penalties
+          details['energy_term'][start:stop] = (chunk_violations
+            - chunk_penalties)
+          details['overlap'][start:stop] = chunk_overlaps
+        for m, saved in enumerate(chunk_spectra):
+          spectra[m].append(saved)
         del batch, predictions, chunk_objs, chunk_violations, chunk_overlaps
         start = stop
         # The chunk succeeded, but only after the allocator freed its cache
@@ -130,9 +182,26 @@ class _SurrogateObjective:
         torch.cuda.empty_cache()
         assert self.batch_size > 1, "Out of memory with only one structure"
         self.batch_size //= 2
+    self.details = details
+    self.spectra = [{key: torch.cat([c[key] for c in chunks])
+      for key in chunks[0]} for chunks in spectra] if (self.save_spectra and
+      S > 0) else None
     return (torch.nan_to_num(objs, nan = float('inf')),
       torch.nan_to_num(violations, nan = float('inf')),
       torch.nan_to_num(overlaps, nan = float('inf')), fitted)
+
+  def _raw_members(self, m, prediction):
+    """The members_raw of the spectra (see the class) of model m, in a dict,
+    from its prediction before the nuisance fit."""
+    mean = prediction[:1]
+    if prediction.shape[0] > 2:
+      # predict scales the deviations of the members from their mean
+      scale = float(getattr(self.models[m], 'scalar', 1.0))
+      raw = mean + (prediction[2:] - mean) / scale if scale != 0 else (
+        prediction[2:])
+    else:
+      raw = mean
+    return {'members_raw': raw.transpose(0, 1).to(torch.float32).cpu()}
 
   def total(self, pos, cell, params = None, return_params = False,
     ids = None):

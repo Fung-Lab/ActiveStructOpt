@@ -1014,6 +1014,12 @@ class EXAFSNuisance:
   def __init__(self, kstep, raw_start, raw_stop, out_start, out_stop,
     kweight = 3, rbkg = 1.0, max_dE0 = 30.0, grid_step = 0.5, ridge = 1e-10,
     device = 'cpu'):
+    # The arguments that apply depends on, in JSON types, to make the same
+    # nuisance again (see fitted_members_from_log)
+    self.settings = {'kstep': float(kstep), 'raw_start': int(raw_start),
+      'raw_stop': int(raw_stop), 'out_start': int(out_start),
+      'out_stop': int(out_stop), 'kweight': kweight, 'rbkg': float(rbkg),
+      'max_dE0': float(max_dE0)}
     self.kstep = kstep
     self.raw_start = raw_start
     self.nraw = raw_stop - raw_start
@@ -1186,6 +1192,14 @@ class EXAFSNuisance:
     return mapped
 
   @torch.no_grad()
+  def fitted_params(self, prediction, target, params):
+    """All the parameters apply uses for each structure, by name: dE0 (eV),
+    (N,), amplitude, (N,), and bkg_coefs, the coefficients of the background
+    spline (of bkg_spline_basis), (N, nspl)."""
+    _, s, c = self.fitted(prediction[0], target, params[:, 0])
+    return {'dE0': params[:, 0], 'amplitude': s, 'bkg_coefs': c}
+
+  @torch.no_grad()
   def project_(self, params):
     """Clamps params in place to the bounds of ΔE0."""
     params[..., 0].clamp_(self.lower, self.upper)
@@ -1241,6 +1255,27 @@ class EXAFSNuisance:
       'bkg': (c @ self.basis.T).cpu().numpy(),
       'mse': torch.mean((fit - target_t) ** 2).item(),
     }
+
+def fitted_members_from_log(log, m = 0, prefix = ''):
+  """The predictions of the members of model m that the objective compared to
+  the target (target_m of the log), (n, k, nout), rebuilt from a structure
+  log (np.load of the .npz file, see USPEX.run): with the calibration of their
+  spread and the nuisance fit, on the k grid k_fitted_m. prefix is '' for the
+  individuals of the search or 'candidate_' for the candidates. Rows of failed
+  relaxations are NaN."""
+  nuisance = EXAFSNuisance(**json.loads(str(log[f'nuisance_settings_{m}'])))
+  raw = torch.tensor(log[f'{prefix}members_raw_{m}'], dtype = torch.float64)
+  dE0, s, c = [torch.tensor(log[f'{prefix}{name}_{m}'], dtype = torch.float64)
+    for name in ('dE0', 'amplitude', 'bkg_coefs')]
+  mean = torch.mean(raw, dim = 1, keepdim = True)
+  members = mean + float(log[f'scale_{m}']) * (raw - mean)
+  fitted = torch.full((*raw.shape[:2], nuisance.nout), float('nan'),
+    dtype = torch.float64)
+  ok = torch.isfinite(dE0)
+  fitted[ok] = s[ok, None, None] * nuisance.resample(members[ok],
+    dE0[ok, None].expand(-1, raw.shape[1])) + (c[ok] @ nuisance.basis.T
+    )[:, None]
+  return fitted.numpy()
 
 def get_raw_sim(sim, traj, kmin_fit = 3.0, kmax_fit = 12.0, kstep = 0.05,
   max_dE0 = 30.0, bin_width = 0.005):

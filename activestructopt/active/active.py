@@ -29,6 +29,26 @@ def load_predictions(file):
   with open(file, 'rb') as f:
     return json.load(f).get('predictions')
 
+def load_optimizer_log(file):
+  """The optimizer's log saved by ActiveLearning.opt_step (None if it did not
+  log)."""
+  with open(file, 'rb') as f:
+    return json.load(f).get('optimizer_log')
+
+def code_version():
+  """The git commit of this package, and whether tracked files were changed
+  since, as a dict (None if not known, e.g. without git)."""
+  git = ['git', '--no-optional-locks', '-C', os.path.dirname(
+    os.path.abspath(__file__))]
+  try:
+    commit, changes = [subprocess.run(git + args, capture_output = True,
+      text = True, timeout = 30, check = True).stdout.strip() for args in (
+      ['rev-parse', 'HEAD'], ['status', '--porcelain',
+      '--untracked-files=no'])]
+  except (OSError, subprocess.SubprocessError):
+    return None
+  return {'commit': commit, 'modified': changes != ''}
+
 class ActiveLearning():
   def __init__(self, simfuncs, targets, initial_structure, index = -1, 
     config = None, target_structure = None, progress_file = None, 
@@ -57,6 +77,10 @@ class ActiveLearning():
     self.new_structure_predictions = []
     # The predictions for the structures returned by the last opt_step
     self.suggestion_predictions = None
+    # The log of the last opt_step's optimizer, if it made one (e.g. USPEX
+    # with save_log), and those of all the steps, saved in the progress file
+    self.optimizer_log = None
+    self.optimizer_logs = []
     self.target_structure = target_structure
     self.save_structures = save_structures
     if not (target_structure is None):
@@ -69,6 +93,7 @@ class ActiveLearning():
           self.configs = progress_dict['configs'] if not override_config else [
             simfunc.setup_config(config) for simfunc in simfuncs]
           self.check_objectives()
+          self.optimizer_logs = progress_dict.get('optimizer_logs', [])
 
           # The resumed dataset does not sample, and in sbatch mode the
           # optimizer (the other user of the sampler) runs in the GPU job
@@ -203,18 +228,22 @@ class ActiveLearning():
             new_structures = self.opt_step(predict_target = predict_target,
               save_file = None, n_structures = max_sim_calls)
             predictions = self.suggestion_predictions
+            optimizer_log = self.optimizer_log
           else:
             new_structures = self.opt_step_sbatch(sbatch_template, i,
               n_structures = max_sim_calls)
             predictions = load_predictions(self.model_params_file)
+            optimizer_log = load_optimizer_log(self.model_params_file)
           #print(new_structure)
           #for ensemble_i in range(len(metrics)):
           #  print(metrics[ensemble_i]['val_error'])
         else:
           new_structures = load_structures(self.model_params_file)
           predictions = load_predictions(self.model_params_file)
+          optimizer_log = load_optimizer_log(self.model_params_file)
 
-        self.update_first_successful(new_structures, predictions)
+        self.update_first_successful(new_structures, predictions,
+          optimizer_log)
 
         #if new_structure_predict:
           #with torch.inference_mode():
@@ -251,17 +280,21 @@ class ActiveLearning():
       print(self.traceback)
       print(self.error)
 
-  def update_first_successful(self, new_structures, predictions = None):
+  def update_first_successful(self, new_structures, predictions = None,
+    optimizer_log = None):
     """Simulates the structures in order, adding the first one whose
     simulation succeeds to the dataset, with its prediction (if given, one
     for each structure), which calibrates the uncertainty of the next
-    steps."""
+    steps. optimizer_log, if given, is added to optimizer_logs, with
+    'simulated', the position in new_structures of the one added."""
     for j, new_structure in enumerate(new_structures):
       try:
         self.dataset.update(new_structure)
         if predictions is not None and hasattr(self.dataset,
           'record_prediction'):
           self.dataset.record_prediction(predictions[j])
+        if optimizer_log is not None:
+          self.optimizer_logs.append({**optimizer_log, 'simulated': j})
         return
       except ASOSimulationException:
         print(f'Simulation of suggested structure {j + 1} of '
@@ -271,7 +304,8 @@ class ActiveLearning():
   def read_opt_step_sbatch(self, file):
     new_structures = load_structures(file)
     self.model_params_file = file
-    self.update_first_successful(new_structures, load_predictions(file))
+    self.update_first_successful(new_structures, load_predictions(file),
+      load_optimizer_log(file))
 
   def opt_step_sbatch(self, sbatch_template, stepi, n_structures = 1):
     # The GPU job always retrains because it starts without trained models
@@ -314,7 +348,14 @@ class ActiveLearning():
     n_structures = 1):
     """Returns a list of up to n_structures suggested structures, best
     first. The predictions for them are kept in suggestion_predictions, and
-    saved in save_file.
+    saved in save_file. The optimizer's log, if it made one (e.g. USPEX with
+    save_log in its args), is kept in optimizer_log, with 'index', the index
+    in the dataset of the structure suggested, and 'step', a summary of the
+    step (see step_log), and saved in save_file; the
+    logs of all the steps are saved in the progress file (with verbosity 0)
+    as 'optimizer_logs'. Its structure_log, if it made one (e.g. USPEX with
+    save_structure_log in its args), is saved in a file of its own (see
+    save_structure_log).
 
     After training, the uncertainty of the ensembles is calibrated (see
     CalibratedEnsemble.calibrate), with the optional settings
@@ -322,6 +363,9 @@ class ActiveLearning():
     samples the prior is computed on, and n_prior (default 5), the number of
     previous suggestions the prior counts as."""
     stepi = len(self.dataset.structures)
+    # Wall time of each part of the step, for the logs
+    seconds = {}
+    t_part = time.perf_counter()
 
     if retrain:
       train_profile = self.configs[0]['aso_params']['model']['profiles'][
@@ -335,6 +379,8 @@ class ActiveLearning():
         self.model_params[i] = model_params
         self.model_errs[i].append(model_err)
         self.model_metrics[i].append(metrics)
+      seconds['train'] = time.perf_counter() - t_part
+      t_part = time.perf_counter()
 
       ensembles = [model for model in self.models if isinstance(model,
         CalibratedEnsemble)]
@@ -346,6 +392,7 @@ class ActiveLearning():
         for model in ensembles:
           model.calibrate(self.dataset, samples,
             n_prior = calibration.get('n_prior', 5))
+      seconds['calibrate'] = time.perf_counter() - t_part
 
       #if not (self.target_structure is None) and predict_target:
       #  with torch.inference_mode():
@@ -370,11 +417,24 @@ class ActiveLearning():
     optimizer_cls = registry.get_optimizer_class(
       self.configs[0]['aso_params']['optimizer']['name'])
 
-    new_structures, obj_values = optimizer_cls().run(self.models,
+    optimizer = optimizer_cls()
+    t_part = time.perf_counter()
+    new_structures, obj_values = optimizer.run(self.models,
       self.dataset, objective, self.sampler, self.opt_constraints,
       N = n_structures, energy_model = self.energy_model,
       **(self.configs[0]['aso_params']['optimizer']['args']), **(opt_profile))
     self.opt_obj_values.append(obj_values)
+    seconds['optimize'] = time.perf_counter() - t_part
+    step_log = self.step_log(acq_profile, seconds) if (optimizer.log
+      is not None or optimizer.structure_log is not None) else None
+    self.optimizer_log = None if optimizer.log is None else {
+      'index': stepi, **optimizer.log, 'step': step_log}
+    if optimizer.structure_log is not None:
+      structure_log_file = self.save_structure_log({
+        **optimizer.structure_log, 'step': np.array(json.dumps(step_log))},
+        stepi)
+      if self.optimizer_log is not None:
+        self.optimizer_log['structure_log_file'] = structure_log_file
     self.suggestion_predictions = predict_suggestions(self.models,
       self.dataset, new_structures)
 
@@ -400,10 +460,59 @@ class ActiveLearning():
             'obj_values': [[] if x is None else x.tolist(
               ) for x in self.opt_obj_values],
       }
+      if self.optimizer_log is not None:
+        res['optimizer_log'] = self.optimizer_log
       with open(save_file, "w") as file: 
         json.dump(res, file)
 
     return new_structures
+
+  def step_log(self, acq_profile, seconds):
+    """A summary of the step for the optimizer's logs, in JSON types: the
+    lowest mismatch of the dataset for each simulation, the held-out error and
+    calibration of each model (see CalibratedEnsemble.calibration; None if
+    not known), the objective's profile, the wall times, the GPU and the
+    version of the code. The optimizer's settings are in its log."""
+    def finite(x):
+      return float(x) if x is not None and np.ndim(x) == 0 and np.isfinite(
+        x) else None
+    calibrations = [getattr(model, 'calibration', None)
+      for model in self.models]
+    return {'n_structures': len(self.dataset.structures),
+      'best_mismatch': [finite(np.nanmin(np.array(m, dtype = float)))
+        for m in self.dataset.mismatches],
+      'model_error': [finite(errs[-1]) if len(errs) > 0 else None
+        for errs in self.model_errs],
+      'calibration': [None if c is None else {key: finite(value)
+        for key, value in c.items()} for c in calibrations],
+      'acq_profile': acq_profile,
+      'seconds': {key: round(t, 3) for key, t in seconds.items()},
+      'gpu': torch.cuda.get_device_name() if torch.cuda.is_available(
+        ) else None,
+      'code': code_version()}
+
+  def save_structure_log(self, arrays, stepi):
+    """Saves the arrays of an optimizer's structure_log in
+    structure_log_{index}_{stepi}.npz, compressed, in the directory of the
+    last progress file (the working directory if there is none), where stepi
+    is the index in the dataset of the structure suggested. Returns the name
+    of the file, or None if it could not be written, which does not stop the
+    optimization."""
+    name = f'structure_log_{self.index}_{stepi}.npz'
+    path = os.path.join(os.path.dirname(self.last_prog_file or ''), name)
+    try:
+      # Written under another name first, so a job that is stopped does not
+      # leave an incomplete log
+      with open(path + '.tmp', 'wb') as file:
+        np.savez_compressed(file, **arrays)
+      os.replace(path + '.tmp', path)
+    except OSError as e:
+      print(f'WARNING: the structure log {path} could not be saved: {e}',
+        flush = True)
+      return None
+    print(f'Saved the structure log {path} '
+      f'({os.path.getsize(path) / 1e6:.1f} MB)', flush = True)
+    return name
 
   def save(self, filename, additional_data = {}):
     if self.verbosity == 0:
@@ -426,6 +535,8 @@ class ActiveLearning():
               ) for x in self.opt_obj_values],
             'configs': self.configs,
       }
+      if self.optimizer_logs:
+        res['optimizer_logs'] = self.optimizer_logs
       with open(filename, "w") as file: 
         try:
           json.dump(res, file)

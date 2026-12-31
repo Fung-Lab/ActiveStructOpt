@@ -12,6 +12,14 @@ import torch
 class BaseOptimizer(ABC):
   # Whether run differentiates the objective
   uses_gradients = False
+  # Details of the last run (a dict of JSON types), for optimizers that can
+  # log them (e.g. USPEX with save_log), which ActiveLearning then saves in
+  # the progress file
+  log = None
+  # A larger log of the last run (a dict of numpy arrays), which
+  # ActiveLearning saves in a file of its own (e.g. USPEX with
+  # save_structure_log)
+  structure_log = None
 
   @classmethod
   def check_objective(cls, objective):

@@ -10,8 +10,10 @@ from activestructopt.energy.base import BaseEnergy
 from activestructopt.common.registry import registry
 from pymatgen.core.structure import IStructure, Structure
 from pymatgen.core import Lattice
+from contextlib import contextmanager
 import numpy as np
 import torch
+import json
 import time
 
 # Evolutionary crystal structure search on the surrogate objective of
@@ -143,6 +145,25 @@ def rattle(frac, mat, σr = 0.3):
   cart = frac @ mat + np.random.normal(scale = σr, size = frac.shape)
   return cart @ np.linalg.inv(mat), mat.copy()
 
+def to_json_number(x):
+  """x as a float rounded to 6 significant digits, None if not finite."""
+  return float(f'{float(x):.6g}') if np.isfinite(float(x)) else None
+
+def to_json_value(x):
+  """x, a setting or a diagnostic, as a JSON type (as a string if it is not
+  a number, a string, None or a list of these)."""
+  if x is None or isinstance(x, (bool, str)):
+    return x
+  if isinstance(x, np.bool_):
+    return bool(x)
+  if isinstance(x, (int, np.integer)):
+    return int(x)
+  if isinstance(x, (float, np.floating)):
+    return to_json_number(x)
+  if isinstance(x, (list, tuple)):
+    return [to_json_value(v) for v in x]
+  return str(x)
+
 def sane_cell(mat, min_angle = 30.0):
   """Whether the cell is right handed, finite and has no angle below
   min_angle (or above 180 - min_angle) degrees."""
@@ -171,7 +192,7 @@ class USPEX(BaseOptimizer):
     energy_scale = 'auto', energy_scale_mult = 0.0, uspex_constraints = None,
     match_tols = (0.2, 0.3, 5.0), batch_size = 128, save_obj_values = False,
     time_limit = None, time_reserve = 1.0, distinct_from_dataset = False,
-    **kwargs) -> list[IStructure]:
+    save_log = False, save_structure_log = False, **kwargs) -> list[IStructure]:
     """Evolutionary search (USPEX) for structures that minimize the
     surrogate objective after relaxation. Returns up to N structures, best
     first, and the saved objective values (or None).
@@ -253,8 +274,95 @@ class USPEX(BaseOptimizer):
 
     The saved objective values are those of each generation's population,
     (M, gens, pop), as the per step values of TorchMT and RMC (the
-    generations not run are NaN)."""
+    generations not run are NaN).
+
+    Log: if save_log, self.log (otherwise None) holds, in JSON types:
+    - individuals: a dict of lists with an entry for every structure relaxed
+      during the search, whose position is its id: generation (0 is the
+      initial population), operator ('sample' or 'dataset' for the initial
+      population, 'copy' for a parent copied after max_tries), parents (their
+      ids), duplicate_of (the id of the better one of its generation's
+      population it matches, or None), and its values: fitness, what is
+      minimized, the sum of objective (a list with a value for each model),
+      penalty (of the soft constraints) and energy_term, or None if overlap
+      (the largest rmin / r) is above 1; mse and std (lists, see
+      _SurrogateObjective); energy (eV/atom); and converged, relax_steps and
+      max_force (eV/Å, None if the energy model does not give them) of its
+      relaxation. Values that are not finite, and those of failed
+      relaxations, are None.
+    - generations: a dict of lists with an entry for each generation: best and
+      median (fitness), distinct, converged and size (of the population), Vuc
+      (Å^3) and seconds (the first includes the setup).
+    - operators: for each, the children accepted and the attempts rejected for
+      an inverted cell (or one that is not finite), a cell that is not sane,
+      and overlapping atoms.
+    - candidates: a list of dicts, best first, of the candidates of the
+      selection after their further relaxation: id, the same values,
+      matched_by (the ids of the worse individuals that match it, among those
+      ranked before the last candidate was found), dataset_match (the index
+      of the first dataset structure it matches, or None), status:
+      'selected', 'rejected by <constraint>', 'duplicate' (of the selected
+      one with the id duplicate_of), 'invalid' (infinite fitness) or 'not
+      checked' (N were already selected); and checks, a list of a dict for
+      each constraint checked: its name, whether it rejected, seconds, and
+      its diagnostics (its attributes last_*, e.g. those of MLIPBurnIn).
+    - dataset_excluded: with distinct_from_dataset, the [id, index of the
+      dataset structure it matches] of those left out of the candidates.
+    - selected: the ids of the returned structures, in order.
+    - seconds: the wall time of each phase, and in total: setup, relax,
+      score, duplicates and children for the search, and final_duplicates
+      (finding the candidates), final_relax, final_score and constraints for
+      the selection.
+    - stop_reason: 'gens', 'time_limit' or 'no finite fitness'.
+    - settings: the arguments of run, with the energy_scale used (the factor
+      of the energy in the fitness) as energy_scale_used.
+    ActiveLearning saves it in the progress file (see
+    ActiveLearning.opt_step).
+
+    Structure log: if save_structure_log, self.structure_log (otherwise None)
+    holds the structures and predictions behind the log, as numpy arrays
+    (float32), which ActiveLearning saves in a .npz file for each step. The
+    first axis of the arrays is the id of the individual, or, for those
+    whose name starts with candidate_, the position in the log's candidates
+    (after their further relaxation). Rows of failed relaxations are NaN.
+    - log: the log above, as a JSON string (whether or not save_log)
+    - atomic_numbers, (natoms,), of the sites of every structure
+    - frac_coords, (n, natoms, 3), and lattice, (n, 3, 3), relaxed
+    - initial_frac_coords and initial_lattice, the same before the relaxation
+      (also for those whose relaxation failed). Only for the individuals, as
+      the further relaxation of a candidate starts from the individual.
+    - for each model m, members_raw_m, (n, k, outdim), and the nuisance
+      parameters, e.g. dE0_m, amplitude_m and bkg_coefs_m for EXAFS (see
+      _SurrogateObjective)
+    - for each model m, scale_m, the calibration of its spread (which
+      members_raw_m is without), and target_m; and for EXAFS k_raw_m and
+      k_fitted_m, the k of the points of the predictions and the target, and
+      nuisance_settings_m, a JSON string.
+    The spectra the objective compared to the target are not stored, as they
+    follow from these (see simulation.exafs.fitted_members_from_log).
+    The samples only scored to choose the initial population from a larger
+    init_pool are in neither log."""
+    settings = {key: to_json_value(value) for key, value in locals().items()
+      if key not in ('self', 'models', 'dataset', 'objective', 'sampler',
+      'constraints', 'energy_model', 'kwargs')}
+    self.log = None
+    self.structure_log = None
+    logging = save_log or save_structure_log
     t_start = time.perf_counter()
+    # Wall time of each phase. Those of the selection are timed apart from the
+    # same ones of the search, by the prefix
+    seconds = {}
+    phase_prefix = ''
+
+    @contextmanager
+    def clock(phase):
+      t0 = time.perf_counter()
+      try:
+        yield
+      finally:
+        key = phase_prefix + phase
+        seconds[key] = seconds.get(key, 0.0) + time.perf_counter() - t0
+
     if energy_model is None:
       raise ValueError('USPEX relaxes every structure, so it needs an '
         'energy_model')
@@ -269,6 +377,10 @@ class USPEX(BaseOptimizer):
       init_pool = pop
     pop = int(pop)
     n_elite = min(int(n_elite), pop - 1)
+    settings.update({'relax_cell': bool(relax_cell), 'n_candidates':
+      int(n_candidates), 'init_pool': int(init_pool), 'pop': pop,
+      'n_elite': n_elite, 'constraints': [type(c).__name__
+      for c in constraints], 'objective': type(objective).__name__})
 
     if uspex_constraints is None:
       soft_constraints = [c for c in constraints if not c.hard_only and (
@@ -284,6 +396,8 @@ class USPEX(BaseOptimizer):
     pool = [sampler.sample() for _ in range(init_pool)] if random_starts else [
       dataset.structures[j].copy() if j < dataset.N else sampler.sample()
       for j in range(init_pool)]
+    origins = [('dataset' if not random_starts and j < dataset.N else
+      'sample', []) for j in range(init_pool)]
     template = pool[0]
     natoms = len(template)
     groups = species_groups(template)
@@ -300,7 +414,8 @@ class USPEX(BaseOptimizer):
 
     surrogate = _SurrogateObjective(models, dataset, objective,
       soft_constraints, template, device, batch_size,
-      overlap_constraints = overlap_constraints)
+      overlap_constraints = overlap_constraints, save_details = logging,
+      save_spectra = save_structure_log)
     # The energy only enters the fitness with a nonzero weight; otherwise it is
     # never evaluated for the fitness (the auto scale's dataset energies
     # included), and is used only by the relaxation
@@ -322,6 +437,7 @@ class USPEX(BaseOptimizer):
     else:
       print('USPEX: no energy in the fitness (the energy model only relaxes)',
         flush = True)
+    settings['energy_scale_used'] = float(scale)
 
     def tensors(structures):
       pos = torch.stack([torch.tensor(s.cart_coords, dtype = torch.float32,
@@ -332,17 +448,23 @@ class USPEX(BaseOptimizer):
 
     def score(structures):
       """Fitness (S,) and per model objective (M, S) of the structures."""
-      pos, cell = tensors(structures)
-      total, objs, overlaps = surrogate.total(pos, cell)
-      total = torch.where(overlaps > 1, torch.full_like(total,
-        float('inf')), total)
-      return total.cpu().numpy().astype(float), objs.cpu()
+      with clock('score'):
+        pos, cell = tensors(structures)
+        total, objs, overlaps = surrogate.total(pos, cell)
+        total = torch.where(overlaps > 1, torch.full_like(total,
+          float('inf')), total)
+        return total.cpu().numpy().astype(float), objs.cpu()
 
     def relax(structures, steps, fmax):
-      """The relaxed structures (None if failed), their energies per atom
-      and whether they converged."""
-      out = energy_model.relax_many(structures, fmax = fmax,
-        steps = steps, relax_cell = relax_cell)
+      """The relaxed structures (None if failed), their energies per atom,
+      whether they converged, and the steps and largest force of each
+      relaxation (see BaseEnergy.last_relaxations; None if not known)."""
+      with clock('relax'):
+        out = energy_model.relax_many(structures, fmax = fmax,
+          steps = steps, relax_cell = relax_cell)
+      info = getattr(energy_model, 'last_relaxations', None)
+      if info is None or len(info) != len(structures):
+        info = [None] * len(structures)
       relaxed, energies, converged = [], [], []
       for r in out:
         if r is None or not (np.all(np.isfinite(r[0])) and np.all(
@@ -356,26 +478,91 @@ class USPEX(BaseOptimizer):
         relaxed.append(make_structure(template, frac, r[1]))
         energies.append(float(r[2]) / natoms)
         converged.append(bool(r[3]))
-      return relaxed, energies, converged
+      return relaxed, energies, converged, info
 
     def evaluate(structures, steps, fmax = relax_fmax, keep_failed = False):
       """Individuals (dicts) of the structures relaxed to fmax for at most
       steps steps, scored, without those whose relaxation failed (or with
       None in their place, if keep_failed). 'fmax' records the force the
       relaxation went to."""
-      relaxed, energies, converged = relax(structures, steps, fmax)
+      relaxed, energies, converged, info = relax(structures, steps, fmax)
       ok = [k for k, r in enumerate(relaxed) if r is not None]
       fitness = np.full(len(structures), np.inf)
       objs = torch.full((M, len(structures)), float('inf'))
+      details = {}
       if ok:
         f, o = score([relaxed[k] for k in ok])
         fitness[ok] = f
         objs[:, ok] = o
+        for key, v in (surrogate.details or {}).items():
+          details[key] = torch.full((*v.shape[:-1], len(structures)),
+            float('nan'))
+          details[key][..., ok] = v.cpu().to(details[key].dtype)
+        spectra = surrogate.spectra
       out = [None if relaxed[k] is None else {'structure': relaxed[k],
         'fitness': float(fitness[k]), 'objs': objs[:, k],
-        'energy': energies[k], 'converged': converged[k], 'fmax': fmax}
+        'energy': energies[k], 'converged': converged[k], 'fmax': fmax,
+        'relax_steps': None if info[k] is None else info[k]['steps'],
+        'max_force': None if info[k] is None else info[k]['max_force'],
+        **{key: v[..., k] for key, v in details.items()}}
         for k in range(len(structures))]
+      if save_structure_log:
+        for row, k in enumerate(ok):
+          out[k]['spectra'] = [{key: v[row].numpy() for key, v in s.items()}
+            for s in spectra]
       return out if keep_failed else [d for d in out if d is not None]
+
+    individuals_log = []
+    # The individuals by id, None if failed (for the structure log)
+    all_individuals = []
+    # The structures they were relaxed from, by id
+    initial_structures = []
+    def log_values(d):
+      return {**{key: to_json_number(d[key]) for key in ('fitness', 'penalty',
+        'energy_term', 'overlap', 'energy')},
+        **{key: [to_json_number(x) for x in d[key]] for key in ('objective',
+        'mse', 'std')}, 'converged': d['converged'],
+        'relax_steps': d['relax_steps'], 'max_force': None if (
+        d['max_force'] is None) else to_json_number(d['max_force'])}
+
+    def log_generation(individuals, structures, origins, generation):
+      """Logs the new individuals (None if failed) of a generation, relaxed
+      from structures, with the (operator, parent ids) of each in origins, and
+      gives them their ids. Returns those that did not fail."""
+      if logging:
+        failed = {**dict.fromkeys(('fitness', 'penalty', 'energy_term',
+          'overlap', 'energy', 'objective', 'mse', 'std')),
+          'converged': False, 'relax_steps': None, 'max_force': None}
+        if save_structure_log:
+          initial_structures.extend(structures)
+        for d, (operator, parent_ids) in zip(individuals, origins):
+          if d is not None:
+            d['id'] = len(individuals_log)
+          individuals_log.append({'generation': generation,
+            'operator': operator, 'parents': parent_ids,
+            **(failed if d is None else log_values(d)), 'duplicate_of': None})
+          if save_structure_log:
+            all_individuals.append(d)
+      return [d for d in individuals if d is not None]
+
+    def structure_arrays(individuals, prefix = ''):
+      """The arrays of the structure log with a row for each of individuals
+      (None if failed)."""
+      def stack(values):
+        shape = next((np.shape(v) for v in values if v is not None), None)
+        return None if shape is None else np.stack([np.full(shape, np.nan)
+          if v is None else v for v in values]).astype(np.float32)
+      arrays = {'frac_coords': stack([None if d is None else
+        d['structure'].frac_coords for d in individuals]),
+        'lattice': stack([None if d is None else
+        d['structure'].lattice.matrix for d in individuals])}
+      first = next((d for d in individuals if d is not None), None)
+      if first is not None:
+        for m in range(M):
+          for key in first['spectra'][m]:
+            arrays[f'{key}_{m}'] = stack([None if d is None else
+              d['spectra'][m][key] for d in individuals])
+      return {prefix + key: v for key, v in arrays.items() if v is not None}
 
     # Primitive cells, so different supercells of one structure match (e.g.
     # anatase in several 24-atom cells), and supercells attempted, so a
@@ -408,37 +595,53 @@ class USPEX(BaseOptimizer):
       individuals.sort(key = lambda d: d['fitness'])
       kept = []
       for d in individuals:
-        d['duplicate'] = np.isfinite(d['fitness']) and any(
-          same(d, k) for k in kept)
+        match = next((k for k in kept if same(d, k)), None) if np.isfinite(
+          d['fitness']) else None
+        d['duplicate'] = match is not None
+        d['duplicate_of'] = None if match is None else match.get('id')
         if not d['duplicate'] and np.isfinite(d['fitness']):
           kept.append(d)
       return len(kept)
 
+    def dataset_match(d):
+      """The index of the first dataset structure that individual d matches,
+      or None."""
+      return next((j for j, s in enumerate(dataset.structures)
+        if same(d['structure'], s)), None)
+
     rejectors = [c for c in overlap_constraints]
     def acceptable(frac, mat):
+      """The structure, or None and why it is rejected."""
       if not sane_cell(mat, min_angle):
-        return None
+        return None, 'cell'
       s = make_structure(template, frac, mat)
       for c in rejectors:
         if c.hard_constraint(s):
-          return None
-      return s
+          return None, 'overlap'
+      return s, None
 
     # 1. Initial population
+    seconds['setup'] = time.perf_counter() - t_start
     if init_pool > pop:
       f, _ = score(pool)
       order = np.argsort(f, kind = 'stable')
       pool = [pool[k] for k in order[:pop]]
+      origins = [origins[k] for k in order[:pop]]
       print(f'USPEX: kept the best {pop} of {init_pool} samples (objective '
         f'{f[order[0]]:.4g} to {f[order[pop - 1]]:.4g}, as sampled)',
         flush = True)
-    population = evaluate(pool, relax_steps)
+    population = log_generation(evaluate(pool, relax_steps,
+      keep_failed = True), pool, origins, 0)
     archive = list(population)
     obj_values = torch.full((M, gens, pop), float('nan')
       ) if save_obj_values else None
 
     Vuc = None
     op_counts = np.zeros(4, dtype = int)
+    op_rejections = [{'inverted': 0, 'cell': 0, 'overlap': 0}
+      for _ in op_names]
+    generations_log = []
+    stop_reason = 'gens'
     # Wall time of each generation (the first includes the setup and the
     # initial pool)
     gen_times = []
@@ -447,7 +650,12 @@ class USPEX(BaseOptimizer):
       now = time.perf_counter()
       gen_times.append(now - t_gen)
       t_gen = now
-      n_distinct = mark_duplicates(population)
+      with clock('duplicates'):
+        n_distinct = mark_duplicates(population)
+      if logging:
+        for d in population:
+          if individuals_log[d['id']]['generation'] == g:
+            individuals_log[d['id']]['duplicate_of'] = d['duplicate_of']
       parents = [d for d in population if not d['duplicate']]
       fitness = np.array([d['fitness'] for d in parents])
       finite = fitness[np.isfinite(fitness)]
@@ -466,7 +674,16 @@ class USPEX(BaseOptimizer):
         f'{Vuc:.1f} Å^3, {(time.perf_counter() - t_start) / 60:.1f} min'
         if len(finite) else f'USPEX generation {g + 1}/{gens}: no finite '
         'fitness', flush = True)
-      if g == gens - 1 or len(finite) == 0:
+      generations_log.append({'best': to_json_number(finite.min()) if (
+        len(finite)) else None, 'median': to_json_number(np.median(finite)
+        ) if len(finite) else None, 'distinct': n_distinct,
+        'converged': int(n_conv), 'size': len(population),
+        'Vuc': to_json_number(Vuc), 'seconds': to_json_number(
+        gen_times[-1])})
+      if len(finite) == 0:
+        stop_reason = 'no finite fitness'
+        break
+      if g == gens - 1:
         break
       if time_limit is not None:
         elapsed = time.perf_counter() - t_start
@@ -476,14 +693,17 @@ class USPEX(BaseOptimizer):
             f'the time limit of {time_limit / 60:.1f} min ({elapsed / 60:.1f} '
             f'min used, about {expected / 60:.1f} min per generation)',
             flush = True)
+          stop_reason = 'time_limit'
           break
 
       # Next generation: the elite, then children
+      t_children = time.perf_counter()
       elite = [d for d in parents if np.isfinite(d['fitness'])][:n_elite]
       weights = rank_weights(fitness, survival, select_p)
       canon = [(d['structure'].frac_coords, canonical_lattice(
         d['structure'].lattice)) for d in parents]
       children = []
+      origins = []
       while len(elite) + len(children) < pop:
         child = None
         for _ in range(max_tries):
@@ -505,17 +725,27 @@ class USPEX(BaseOptimizer):
               frac, mat = rattle(*canon[i], σr = σr)
           det = np.linalg.det(mat)
           if not np.isfinite(det) or det <= 0:
+            op_rejections[op]['inverted'] += 1
             continue
           mat = mat * (Vuc / det) ** (1 / 3)
-          child = acceptable(frac, mat)
-          if child is not None:
+          child, reason = acceptable(frac, mat)
+          if child is None:
+            op_rejections[op][reason] += 1
+          else:
             op_counts[op] += 1
+            origin = (op_names[op], [i, j] if op == 0 else [i])
             break
         if child is None:
-          child = parents[np.random.choice(len(parents), p = weights)][
-            'structure'].copy()
+          i = np.random.choice(len(parents), p = weights)
+          child = parents[i]['structure'].copy()
+          origin = ('copy', [i])
         children.append(child)
-      new = evaluate(children, relax_steps)
+        if logging:
+          origins.append((origin[0], [parents[k]['id'] for k in origin[1]]))
+      seconds['children'] = seconds.get('children', 0.0) + (
+        time.perf_counter() - t_children)
+      new = log_generation(evaluate(children, relax_steps,
+        keep_failed = True), children, origins, g + 1)
       archive += new
       population = elite + new
 
@@ -527,15 +757,23 @@ class USPEX(BaseOptimizer):
     ranked = sorted([d for d in archive if np.isfinite(d['fitness'])],
       key = lambda d: d['fitness'])
     candidates = []
-    for d in ranked:
-      if distinct_from_dataset and any(same(d['structure'], s)
-        for s in dataset.structures):
-        continue
-      if any(same(d, c) for c in candidates):
-        continue
-      candidates.append(d)
-      if len(candidates) == n_candidates:
-        break
+    dataset_excluded = []
+    phase_prefix = 'final_'
+    with clock('duplicates'):
+      for d in ranked:
+        if distinct_from_dataset:
+          match = dataset_match(d)
+          if match is not None:
+            dataset_excluded.append([d.get('id'), match])
+            continue
+        match = next((c for c in candidates if same(d, c)), None)
+        if match is not None:
+          match['matched_by'].append(d.get('id'))
+          continue
+        d['matched_by'] = []
+        candidates.append(d)
+        if len(candidates) == n_candidates:
+          break
     print(f'USPEX: {len(candidates)} distinct candidates from {len(archive)} '
       'relaxed structures', flush = True)
     # Always done, even past the time limit, so the suggestions are relaxed
@@ -556,6 +794,9 @@ class USPEX(BaseOptimizer):
           f'{d["fitness"]:.4g} after further relaxation ('
           f'{"converged" if d["converged"] else "not converged"})',
           flush = True)
+        if logging:
+          d['id'] = candidates[k]['id']
+        d['matched_by'] = candidates[k]['matched_by']
         candidates[k] = d
       candidates.sort(key = lambda d: d['fitness'])
     for k, d in enumerate(candidates):
@@ -565,22 +806,42 @@ class USPEX(BaseOptimizer):
     checks = [c for c in constraints if not c.hard_only] + [
       c for c in constraints if c.hard_only]
     selected = []
+    selected_ids = []
     n_rejected = 0
+    phase_prefix = ''
     for d in candidates:
-      if not np.isfinite(d['fitness']) or any(same(d['structure'], s)
-        for s in selected):
+      d['checks'] = []
+      if not np.isfinite(d['fitness']):
+        d['status'] = 'invalid'
+        continue
+      match = next((k for k, s in enumerate(selected) if same(
+        d['structure'], s)), None)
+      if match is not None:
+        d['status'] = 'duplicate'
+        d['duplicate_of'] = selected_ids[match]
         continue
       rejected = False
       for c in checks:
-        if c.hard_constraint(d['structure']):
+        t_check = time.perf_counter()
+        with clock('constraints'):
+          violated = bool(c.hard_constraint(d['structure']))
+        d['checks'].append({'constraint': type(c).__name__,
+          'rejected': violated, 'seconds': to_json_number(
+          time.perf_counter() - t_check), **{key[len('last_'):]:
+          to_json_value(value) for key, value in vars(c).items()
+          if key.startswith('last_')}})
+        if violated:
           reason = getattr(c, 'last_reason', None)
           print(f'Candidate rejected by {type(c).__name__}'
             + (f': {reason}' if reason else ''), flush = True)
           rejected = True
+          d['status'] = f'rejected by {type(c).__name__}'
           n_rejected += 1
           break
       if not rejected:
         selected.append(d['structure'])
+        d['status'] = 'selected'
+        selected_ids.append(d.get('id'))
         if len(selected) == N:
           break
     print(f'USPEX: {n_rejected} candidates rejected by the constraints; '
@@ -593,4 +854,48 @@ class USPEX(BaseOptimizer):
         'pass the constraints and are distinct from each other'
         + (' and the dataset' if distinct_from_dataset else '') +
         '; consider more generations or n_candidates', flush = True)
+    if logging:
+      seconds['total'] = time.perf_counter() - t_start
+      log = {'optimizer': 'USPEX',
+        'individuals': {key: [d[key] for d in individuals_log]
+          for key in individuals_log[0]},
+        'generations': {key: [d[key] for d in generations_log]
+          for key in generations_log[0]},
+        'operators': {name: {'accepted': int(n), 'rejected': rejected}
+          for name, n, rejected in zip(op_names, op_counts, op_rejections)},
+        'candidates': [{'id': d['id'], **log_values(d),
+          'matched_by': d['matched_by'], 'dataset_match': dataset_match(d),
+          'status': d.get('status', 'not checked'),
+          'duplicate_of': d['duplicate_of'] if d.get('status'
+            ) == 'duplicate' else None, 'checks': d.get('checks', [])}
+          for d in candidates],
+        'dataset_excluded': dataset_excluded,
+        'selected': selected_ids,
+        'seconds': {key: to_json_number(t) for key, t in seconds.items()},
+        'stop_reason': stop_reason,
+        'settings': settings}
+      if save_log:
+        self.log = log
+      if save_structure_log:
+        self.structure_log = {'log': np.array(json.dumps(log)),
+          'atomic_numbers': np.array(template.atomic_numbers),
+          'initial_frac_coords': np.array([s.frac_coords
+            for s in initial_structures], dtype = np.float32),
+          'initial_lattice': np.array([s.lattice.matrix
+            for s in initial_structures], dtype = np.float32),
+          **structure_arrays(all_individuals),
+          **structure_arrays(candidates, 'candidate_')}
+        for m in range(M):
+          self.structure_log[f'scale_{m}'] = np.array(float(getattr(
+            models[m], 'scalar', 1.0)))
+          self.structure_log[f'target_{m}'] = np.asarray(dataset.targets[m])
+          if hasattr(surrogate.nuisances[m], 'settings'):
+            self.structure_log[f'nuisance_settings_{m}'] = np.array(
+              json.dumps(surrogate.nuisances[m].settings))
+          for name, k in (('k_raw', getattr(dataset.simfuncs[m], 'raw_k',
+            None)), ('k_fitted', getattr(surrogate.nuisances[m], 'k_out',
+            None))):
+            if k is not None:
+              self.structure_log[f'{name}_{m}'] = (k.cpu().numpy()
+                if torch.is_tensor(k) else np.asarray(k))
     return selected, obj_values

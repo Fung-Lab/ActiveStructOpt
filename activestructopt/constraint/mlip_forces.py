@@ -22,6 +22,8 @@ class MLIPForces(BaseConstraint):
     # Step (Å) of the finite difference of the forces used for the gradient
     # of the 'mt' soft constraint
     self.fd_step = fd_step
+    # The largest force (eV/Å) of the last structure hard_constraint checked
+    self.last_max_force = None
 
   def soft_constraint(self, data, data_style = 'pmg', **kwargs):
     if data_style == 'pmg':
@@ -87,4 +89,5 @@ class MLIPForces(BaseConstraint):
 
   def hard_constraint(self, structure: IStructure, **kwargs):
     forces = self.mlip.calculate(self.adaptor.get_atoms(structure))['forces']
-    return np.max(np.linalg.norm(forces, axis = 1)) > self.force_cutoff
+    self.last_max_force = np.max(np.linalg.norm(forces, axis = 1))
+    return self.last_max_force > self.force_cutoff

@@ -64,6 +64,11 @@ class CalibratedEnsemble(BaseModel):
   (1 until calibrated) and sim_index, and norm if they only predict the shape
   of the spectra (see average_spectrum), and call initial_calibration at the
   end of train."""
+  # What the last calibrate found, in JSON types: scale, prior,
+  # n_predictions, the number of previous predictions it used, and
+  # heldout_error, the mean squared held-out error of the initial samples
+  # (None with a test set)
+  calibration = None
 
   @abstractmethod
   def batch_structures(self, structures):
@@ -218,6 +223,8 @@ class CalibratedEnsemble(BaseModel):
         ratios.append(ratio)
 
     self.scalar = update_scale(prior, ratios, n_prior)
+    self.calibration = {'scale': self.scalar, 'prior': float(prior),
+      'n_predictions': len(ratios), 'heldout_error': self._heldout_error}
     print(f'Uncertainty calibration of model {self.sim_index}: scale '
       f'{self.scalar:.4g} (prior {prior:.4g}, {len(ratios)} previous '
       'predictions)', flush = True)
