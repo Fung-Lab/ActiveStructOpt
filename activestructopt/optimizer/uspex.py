@@ -173,19 +173,29 @@ def sane_cell(mat, min_angle = 30.0):
   return bool(np.all(angles >= min_angle) and np.all(
     angles <= 180 - min_angle))
 
+# The default (ltol, stol, angle_tol) of the StructureMatcher: lattice vectors
+# within 2%, sites within 0.05 (V / natoms)^(1/3), and angles within 2 degrees.
+# Tight, so only near copies match, not every structure of a basin: just loose
+# enough for all the repeated suggestions of a run on TiO2 with 24 atoms, whose
+# sites were within 0.045 (V / natoms)^(1/3), about 0.1 Å, of each other, and
+# whose mismatches differed by up to 5.4%
+MATCH_TOLS = (0.02, 0.05, 2.0)
+
 def make_matcher(match_tols):
   """The StructureMatcher that tells the structures of a search apart.
   Primitive cells, so different supercells of one structure match (e.g.
   anatase in several 24-atom cells), and supercells attempted, so a structure
-  that reduces to a smaller cell still matches a distorted copy that does not
-  reduce. The tolerances, (ltol, stol, angle_tol), are unchanged by either."""
+  that reduces to a smaller cell still matches a copy, distorted within the
+  tolerances, that does not reduce. The tolerances, match_tols = (ltol, stol,
+  angle_tol), are unchanged by either."""
   from pymatgen.analysis.structure_matcher import StructureMatcher
   return StructureMatcher(ltol = match_tols[0], stol = match_tols[1],
     angle_tol = match_tols[2], primitive_cell = True, scale = False,
     attempt_supercell = True)
 
 def structures_match(matcher, sa, sb, volume_tol = 0.05):
-  """Whether two structures are close in volume and matched by matcher."""
+  """Whether two structures are close in volume (within a fraction volume_tol)
+  and matched by matcher."""
   if abs(sa.volume - sb.volume) > volume_tol * max(sa.volume, sb.volume):
     return False
   try:
@@ -201,9 +211,11 @@ class USPEX(BaseOptimizer):
     pass
 
   @classmethod
-  def redundant(cls, structure, others, match_tols = (0.2, 0.3, 5.0),
+  def redundant(cls, structure, others, match_tols = MATCH_TOLS,
     **kwargs):
-    """Whether structure matches one of others, as the duplicates of run."""
+    """Whether structure matches one of others, by the volume and the
+    StructureMatcher, as run compares its candidates to the dataset and to
+    avoid (without the energy, which it also compares between its own)."""
     matcher = make_matcher(match_tols)
     return any(structures_match(matcher, structure, s) for s in others)
 
@@ -219,7 +231,7 @@ class USPEX(BaseOptimizer):
     shift2prob = 0.05, σl = 0.7, nperms = 3, σr = 0.3, w_adapt = 0.5,
     N_adapt = 4, min_angle = 30.0, max_tries = 200, n_candidates = None,
     energy_scale = 'auto', energy_scale_mult = 0.0, uspex_constraints = None,
-    match_tols = (0.2, 0.3, 5.0), batch_size = 128, save_obj_values = False,
+    match_tols = MATCH_TOLS, batch_size = 128, save_obj_values = False,
     time_limit = None, time_reserve = 1.0, distinct_from_dataset = False,
     save_log = False, save_structure_log = False, avoid = (),
     **kwargs) -> list[IStructure]:
@@ -250,14 +262,16 @@ class USPEX(BaseOptimizer):
 
     2. Each generation: the new structures are relaxed and scored, and a
     structure that matches a better one of the population (pymatgen's
-    StructureMatcher with (ltol, stol, angle_tol) = match_tols, after a
-    check of the energy and volume) is a duplicate, which is never chosen
-    as a parent. The next generation keeps the n_elite best distinct
-    structures as they are (elitism), and fills the rest with children of
-    parents chosen with the USPEX rank weights (see rank_weights, survival
-    and select_p), each made by one variation operator, chosen with
-    probabilities proportional to p_heredity, p_lattice, p_permutation
-    (not for one species) and p_rattle:
+    StructureMatcher with (ltol, stol, angle_tol) = match_tols, by default
+    MATCH_TOLS, after a check that the energies are within 0.01 eV/atom and
+    the volumes within 5%) is a duplicate, which is never chosen as a parent.
+    With the tight default, only near copies are duplicates, so less similar
+    structures of the same basin can all be parents. The next generation keeps
+    the n_elite best distinct structures as they are (elitism), and fills the
+    rest with children of parents chosen with the USPEX rank weights (see
+    rank_weights, survival and select_p), each made by one variation operator,
+    chosen with probabilities proportional to p_heredity, p_lattice,
+    p_permutation (not for one species) and p_rattle:
 
     - heredity: cut and splice of two parents (see heredity, shift1prob,
       shift2prob)
@@ -276,20 +290,20 @@ class USPEX(BaseOptimizer):
     max_overlap, e.g. LennardJonesRepulsion).
 
     3. Selection: every relaxed structure of every generation, by fitness,
-    keeping up to n_candidates (default 4 N) that do not match each other,
-    so a suggestion is a real alternative if the simulation of a better one
-    fails. They may match a dataset structure unless distinct_from_dataset:
-    an objective that accounts for the uncertainty (e.g.
+    keeping up to n_candidates (default 4 N) that do not match each other
+    (see match_tols above), so a suggestion is not a near copy of a better one
+    whose simulation failed. They may match a dataset structure unless
+    distinct_from_dataset: an objective that accounts for the uncertainty (e.g.
     ExpectedImprovement) is left to favor new structures by itself, but one
     that does not (e.g. MSE) may suggest the same structure again. Those not
     yet relaxed to final_relax_fmax (eV/Å) are relaxed further, for at most
     final_relax_steps steps, and scored again: those whose relaxation did
     not converge and, if final_relax_fmax is below relax_fmax (a looser
-    relaxation during the search, which is enough to tell the basins
-    apart), all of them. The first N
-    of them, by fitness, that no constraint (including hard_only ones, e.g.
-    MLIPBurnIn) rejects are returned, the cheaper constraints checked
-    first.
+    relaxation during the search, to save time), all of them. As this can
+    bring them closer, they are then compared again to each other and, if
+    distinct_from_dataset, to the dataset. The first N of those left, by
+    fitness, that no constraint (including hard_only ones, e.g. MLIPBurnIn)
+    rejects are returned, the cheaper constraints checked first.
 
     avoid: structures (e.g. already suggested for another objective) that the
     suggestions must not match. They are left out of the candidates, and
@@ -338,8 +352,9 @@ class USPEX(BaseOptimizer):
       of the first dataset structure it matches, or None), status:
       'selected', 'rejected by <constraint>', 'duplicate' (of the selected
       one with the id duplicate_of), 'avoided' (matches a structure of
-      avoid), 'invalid' (infinite fitness) or 'not checked' (N were already
-      selected); and checks, a list of a dict for
+      avoid), 'in dataset' (matches one of the dataset, with
+      distinct_from_dataset), 'invalid' (infinite fitness) or 'not
+      checked' (N were already selected); and checks, a list of a dict for
       each constraint checked: its name, whether it rejected, seconds, and
       its diagnostics (its attributes last_*, e.g. those of MLIPBurnIn).
     - dataset_excluded: with distinct_from_dataset, the [id, index of the
@@ -359,10 +374,11 @@ class USPEX(BaseOptimizer):
 
     Structure log: if save_structure_log, self.structure_log (otherwise None)
     holds the structures and predictions behind the log, as numpy arrays
-    (float32), which ActiveLearning saves in a .npz file for each step. The
-    first axis of the arrays is the id of the individual, or, for those
-    whose name starts with candidate_, the position in the log's candidates
-    (after their further relaxation). Rows of failed relaxations are NaN.
+    (float32), which ActiveLearning saves in a .npz file for each objective
+    of each step. The first axis of the arrays is the id of the individual,
+    or, for those whose name starts with candidate_, the position in the log's
+    candidates (after their further relaxation). Rows of failed relaxations
+    are NaN.
     - log: the log above, as a JSON string (whether or not save_log)
     - atomic_numbers, (natoms,), of the sites of every structure
     - frac_coords, (n, natoms, 3), and lattice, (n, 3, 3), relaxed
@@ -605,8 +621,8 @@ class USPEX(BaseOptimizer):
 
     def same(a, b, energy_tol = 0.01):
       """Whether individuals (or structures, with energy None) a and b are
-      the same structure: close in energy per atom and volume, and matched
-      by the StructureMatcher."""
+      the same structure: close in energy per atom (within energy_tol, eV, if
+      both are known) and volume, and matched by the StructureMatcher."""
       sa = a['structure'] if isinstance(a, dict) else a
       sb = b['structure'] if isinstance(b, dict) else b
       if isinstance(a, dict) and isinstance(b, dict) and np.isfinite(
@@ -854,6 +870,10 @@ class USPEX(BaseOptimizer):
         continue
       if avoid_match(d) is not None:
         d['status'] = 'avoided'
+        continue
+      # Again, as the further relaxation can bring it to one
+      if distinct_from_dataset and dataset_match(d) is not None:
+        d['status'] = 'in dataset'
         continue
       match = next((k for k, s in enumerate(selected) if same(
         d['structure'], s)), None)
