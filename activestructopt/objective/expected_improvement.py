@@ -137,23 +137,28 @@ class ExpectedImprovement(BaseObjective):
     totals = weights @ mismatches
     totals = totals[np.isfinite(totals)]
     if len(totals) == 0:
-      raise ValueError('ExpectedImprovement needs a simulated structure with '
-        'a finite mismatch')
+      raise ValueError(f'{type(self).__name__} needs a simulated structure '
+        'with a finite mismatch')
     # Positive, as the improvement is relative to it
     self.best = max(float(np.min(totals)), 1e-300)
     self._step_seed = self.seed + mismatches.shape[1]
     self._draws = {}
 
+  def log_acquisition(self, mse):
+    """Log of the acquisition function, (N,), over the samples mse, (R, N),
+    of the (weighted) sum of the mean squared errors."""
+    return log_expected_improvement(mse, self.best, self.smoothing)
+
   def get(self, predictions: list[torch.Tensor], targets, device = 'cpu',
     N = 1, M = 1):
     if torch.is_grad_enabled() and any(p.requires_grad for p in predictions):
-      raise ValueError('ExpectedImprovement does not support gradients; use '
-        'it with an optimizer that does not need them (e.g. USPEX or RMC)')
+      raise ValueError(f'{type(self).__name__} does not support gradients; '
+        'use it with an optimizer that does not need them (e.g. USPEX or RMC)')
     if self.best is None:
-      raise ValueError('ExpectedImprovement.setup(dataset) must be called '
+      raise ValueError(f'{type(self).__name__}.setup(dataset) must be called '
         'before get')
     if any(p.shape[0] < 4 for p in predictions):
-      raise ValueError('ExpectedImprovement needs the predictions of the '
+      raise ValueError(f'{type(self).__name__} needs the predictions of the '
         'members of an ensemble (predict with return_members = True, e.g. '
         'MTEnsemble or UMAEnsemble)')
 
@@ -171,6 +176,6 @@ class ExpectedImprovement(BaseObjective):
         weight = 1.0 if self.weights is None else self.weights[j]
         mse += weight * sample_mse(members[j], targets[j],
           self._draws[key][j], self.independent)
-      total = -log_expected_improvement(mse, self.best, self.smoothing)
+      total = -self.log_acquisition(mse)
       total = total.to(predictions[0].dtype)
       return (total / M).expand(M, N).clone(), torch.sum(total).reshape(1)
