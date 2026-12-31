@@ -366,6 +366,9 @@ class ActiveLearning():
     # Wall time of each part of the step, for the logs
     seconds = {}
     t_part = time.perf_counter()
+    samples = []
+    n_samples = self.configs[0]['aso_params'].get('calibration', {}).get(
+      'n_samples', 32)
 
     if retrain:
       train_profile = self.configs[0]['aso_params']['model']['profiles'][
@@ -388,7 +391,7 @@ class ActiveLearning():
         calibration = self.configs[0]['aso_params'].get('calibration', {})
         # The prior comes from the test set, if there is one
         samples = [] if len(self.dataset.test_indices) > 0 else fresh_samples(
-          self.sampler, self.dataset, calibration.get('n_samples', 32))
+          self.sampler, self.dataset, n_samples)
         for model in ensembles:
           model.calibrate(self.dataset, samples,
             n_prior = calibration.get('n_prior', 5))
@@ -412,7 +415,9 @@ class ActiveLearning():
 
     objective_cls = registry.get_objective_class(acq_profile['name'])
     objective = objective_cls(**(acq_profile['args']), )
-    objective.setup(self.dataset)
+    if objective.needs_samples and len(samples) == 0:
+      samples = fresh_samples(self.sampler, self.dataset, n_samples)
+    objective.setup(self.dataset, models = self.models, samples = samples)
 
     optimizer_cls = registry.get_optimizer_class(
       self.configs[0]['aso_params']['optimizer']['name'])
@@ -425,7 +430,8 @@ class ActiveLearning():
       **(self.configs[0]['aso_params']['optimizer']['args']), **(opt_profile))
     self.opt_obj_values.append(obj_values)
     seconds['optimize'] = time.perf_counter() - t_part
-    step_log = self.step_log(acq_profile, seconds) if (optimizer.log
+    step_log = self.step_log(acq_profile, seconds,
+      objective.scales()) if (optimizer.log
       is not None or optimizer.structure_log is not None) else None
     self.optimizer_log = None if optimizer.log is None else {
       'index': stepi, **optimizer.log, 'step': step_log}
@@ -467,11 +473,12 @@ class ActiveLearning():
 
     return new_structures
 
-  def step_log(self, acq_profile, seconds):
+  def step_log(self, acq_profile, seconds, objective_scales = None):
     """A summary of the step for the optimizer's logs, in JSON types: the
     lowest mismatch of the dataset for each simulation, the held-out error and
     calibration of each model (see CalibratedEnsemble.calibration; None if
-    not known), the objective's profile, the wall times, the GPU and the
+    not known), the objective's profile and the parameters it set from the
+    data (see BaseObjective.scales; None if none), the wall times, the GPU and the
     version of the code. The optimizer's settings are in its log."""
     def finite(x):
       return float(x) if x is not None and np.ndim(x) == 0 and np.isfinite(
@@ -486,6 +493,7 @@ class ActiveLearning():
       'calibration': [None if c is None else {key: finite(value)
         for key, value in c.items()} for c in calibrations],
       'acq_profile': acq_profile,
+      'objective_scales': objective_scales,
       'seconds': {key: round(t, 3) for key, t in seconds.items()},
       'gpu': torch.cuda.get_device_name() if torch.cuda.is_available(
         ) else None,

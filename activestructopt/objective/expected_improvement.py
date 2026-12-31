@@ -130,7 +130,7 @@ class ExpectedImprovement(BaseObjective):
     self.best = None
     self._draws = {}
 
-  def setup(self, dataset):
+  def setup(self, dataset, models = None, samples = ()):
     mismatches = np.array(dataset.mismatches, dtype = float) # (M, N)
     weights = np.ones(len(mismatches)) if self.weights is None else np.array(
       self.weights, dtype = float)
