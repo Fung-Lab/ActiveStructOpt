@@ -27,7 +27,8 @@ class KFoldsDataset(BaseDataset):
     self.N = N
     self.k = k
     self.simfuncs = simulations
-    # Seconds to wait for a simulation, or None to wait indefinitely
+    # Seconds to wait for each stage of a simulation (see
+    # BaseSimulation.stage), or None to wait indefinitely
     self.sim_time_limit = sim_time_limit
     # Whether to let simulations delete their files once they are no longer
     # needed (e.g. failed or non-best EXAFS run folders, see gc_folders)
@@ -59,6 +60,7 @@ class KFoldsDataset(BaseDataset):
 
       sim_calls = [1 for _ in range(self.N)]
       sim_timers = [0 for _ in range(self.N)]
+      sim_stages = [None for _ in range(self.N)]
       while self.sims_incomplete():
         for i in range(self.N):
           if self.sims_incomplete(s = i):
@@ -74,6 +76,11 @@ class KFoldsDataset(BaseDataset):
                       raise ASOSimulationException('NaN Mismatch')
                     self.folders[j][i] = self.sim_folder(y_promises[j][i])
                     self.gc_folders()
+                  elif self.stages([y_promises[l][i] for l in range(len(
+                    self.simfuncs))]) != sim_stages[i]:
+                    sim_stages[i] = self.stages([y_promises[l][i]
+                      for l in range(len(self.simfuncs))])
+                    sim_timers[i] = 0
                   elif self.time_limit_exceeded(sim_timers[i]):
                     raise ASOSimulationException('Simulation exceeded time limit')
             except ASOSimulationException as e:
@@ -156,6 +163,10 @@ class KFoldsDataset(BaseDataset):
             shutil.rmtree(folder)
           folders[i] = None
 
+  def stages(self, y_promises):
+    """The stage each of the simulations of a structure is in."""
+    return [getattr(y_promise, 'stage', 0) for y_promise in y_promises]
+
   def time_limit_exceeded(self, sim_timer):
     return self.sim_time_limit is not None and sim_timer > self.sim_time_limit
 
@@ -186,7 +197,8 @@ class KFoldsDataset(BaseDataset):
     tried = []
     positions = [-1] * len(suggestions)
     # The simulations of the structure of each list being simulated: the
-    # promises, spectra, mismatches and seconds waited (None if none is)
+    # promises, their stages, spectra, mismatches and seconds waited in these
+    # stages (None if none is)
     running = [None] * len(suggestions)
     done = {}
 
@@ -212,7 +224,7 @@ class KFoldsDataset(BaseDataset):
           time.sleep(5)
         tried.append(structure)
         running[n] = {'promises': [], 'ys': [None] * M,
-          'mismatches': [None] * M, 'timer': 0}
+          'mismatches': [None] * M, 'stages': None, 'timer': 0}
         try:
           for j in range(M):
             y_promise = copy.deepcopy(self.simfuncs[j])
@@ -234,6 +246,9 @@ class KFoldsDataset(BaseDataset):
         if all(y is not None for y in sim['ys']):
           done[n] = sim
           running[n] = None
+        elif self.stages(sim['promises']) != sim['stages']:
+          sim['stages'] = self.stages(sim['promises'])
+          sim['timer'] = 0
         elif self.time_limit_exceeded(sim['timer']):
           raise ASOSimulationException('Simulation exceeded time limit')
       except ASOSimulationException as e:

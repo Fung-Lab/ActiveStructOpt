@@ -5,6 +5,12 @@ class ASOSimulationException(Exception):
     pass
 
 class BaseSimulation(ABC):
+  # The stage a simulation started by get is in, for those of several jobs one
+  # after another, where check_done, which must not wait, starts the next job
+  # once the one before is done (e.g. EXAFS). A dataset's time limit is for
+  # each stage
+  stage = 0
+
   @abstractmethod
   def __init__(self, initial_structure: IStructure, **kwargs) -> None:
     pass

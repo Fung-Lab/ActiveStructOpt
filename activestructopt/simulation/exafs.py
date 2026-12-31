@@ -1308,6 +1308,13 @@ def get_raw_sim(sim, traj, kmin_fit = 3.0, kmax_fit = 12.0, kstep = 0.05,
 class EXAFS(BaseSimulation):
   """EXAFS from FEFF paths averaged over an MLIP MD trajectory.
 
+  A simulation has two stages: the FEFF and MD jobs, submitted by get, and
+  the opt job, which computes the spectra from their results, submitted by the
+  first check_done after they are finished. check_done never waits, and is
+  True once the opt job is finished too, so many simulations can be in either
+  stage at the same time. time_limit is the longest the opt job can take,
+  including its time in the queue, in units of 30 s.
+
   resolve returns the raw spectra of each absorber (see get_raw_sim), on the
   raw grid (not k-weighted), which the model is trained on. ΔE0 (within
   +/- max_dE0 eV), the amplitude and a background spline (with knot spacing
@@ -1487,11 +1494,30 @@ class EXAFS(BaseSimulation):
         print(e.output)
 
     self.group = group
+    self.stage = 0
     self.folder = new_folder
     self.params = params
     self.inds = absorber_indices 
 
   def check_done(self):
+    """Whether the simulation is finished, without waiting. Submits the opt
+    job when the FEFF and MD jobs are finished. Raises an
+    ASOSimulationException if a job failed or the opt job took too long."""
+    if self.stage == 0:
+      if not self.check_inputs_done():
+        return False
+      self.submit_opt()
+      self.stage = 1
+      return False
+
+    if self.check_opt_done():
+      return True
+    if time.monotonic() - self.opt_start > 30 * self.time_limit:
+      raise ASOSimulationException(f"Optimization not finished in time limit")
+    return False
+
+  def check_inputs_done(self):
+    """Whether the FEFF and MD jobs are finished."""
     if not os.path.isdir(self.folder):
       raise ASOSimulationException(f"Folder {self.folder} was deleted")
 
@@ -1522,7 +1548,8 @@ class EXAFS(BaseSimulation):
 
     return os.path.isfile(os.path.join(self.folder, "DONE"))
 
-  def resolve(self):
+  def submit_opt(self):
+    """Submits the opt job."""
     assert self.sbatch_opt_template is not None, "Need opt template for now"
 
     with open(self.sbatch_opt_template, 'r') as file:
@@ -1546,17 +1573,14 @@ class EXAFS(BaseSimulation):
     except subprocess.CalledProcessError as e:
       print(e.output)
 
-    print(f'Running optimization for {self.folder}')
+    self.opt_start = time.monotonic()
+    print(f'Running optimization for {self.folder}', flush = True)
 
-    finished = False
-    for _ in range(self.time_limit):
-      finished = self.check_opt_done()
-      if finished:
-        break
+  def resolve(self):
+    """The raw spectra. Only waits if the simulation is not finished (see
+    check_done), for datasets that do not check."""
+    while not self.check_done():
       time.sleep(30)
-
-    if not finished:
-      raise ASOSimulationException(f"Optimization not finished in time limit")
 
     if not os.path.isfile(os.path.join(self.folder, 'chi_k.dat')):
       raise ASOSimulationException(f"Optimization failed")
